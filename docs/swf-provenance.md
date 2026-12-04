@@ -38,6 +38,14 @@ Conclusion: **not protected.** A plain CS4 export. The lengths are correct and t
 tail terminator is where it should be, but the head of the body is not a RECT in
 most cases — so the fault is the body layout, not a key.
 
+## Correction, 2026-12-04
+
+`DoABC` + `SymbolClass` are **normal in every AS3 file**. Two references sent after
+this note carry both and are ordinary Animate exports, not protected ones. A stub
+only means protection when it sits beside `DefineBinaryData` holding the payload —
+bytecode alone proves nothing. The rule below is still right about what to probe,
+but presence of a stub is not a verdict by itself.
+
 ## Rule
 
 Run the probe first. Only build an unpacking stage when a stub tag exists. When it
