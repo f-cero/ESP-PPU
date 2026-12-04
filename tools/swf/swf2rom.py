@@ -181,7 +181,29 @@ def parse_place(body, move=False):
         br.align(); br.u16()
     if flags & 0x20: rec['name'] = body[br.pos:br.pos+64].split(b'\0')[0].decode('latin1')
     if flags & 0x40: rec['ratio'] = br.u16()
+    if flags & 0x80: rec['clip'] = clip_actions(body, br)
     return rec
+
+CLIP_EV = [(0x0001, 'load'), (0x0002, 'enterFrame'), (0x0004, 'unload'),
+           (0x0008, 'mouseMove'), (0x0010, 'mouseDown'), (0x0020, 'mouseUp'),
+           (0x0040, 'keyDown'), (0x0080, 'keyUp'), (0x0200, 'initialize'),
+           (0x0400, 'press'), (0x0800, 'release'), (0x1000, 'releaseOutside'),
+           (0x2000, 'rollOver'), (0x4000, 'rollOut'), (0x8000, 'dragOver')]
+
+def clip_actions(body, br):
+    """ClipActions: reserved u16, all-flags u16, then {event flags u16,
+    size u32, actions} until a zero flag word. rollOver/press handlers are
+    the hover/select path a menu needs."""
+    out = []
+    br.align(); br.u16(); br.u16()
+    while br.pos + 4 <= len(body):
+        ev = br.u16()
+        if ev == 0: break
+        ln = struct.unpack_from('<I', body, br.pos)[0]; br.pos += 4
+        code = body[br.pos:br.pos + ln]; br.pos += ln
+        for bit, nm in CLIP_EV:
+            if ev & bit: out.append((nm, code))
+    return out
 
 AS_NAMES = {0x96:'push', 0x17:'pop', 0x1C:'getVariable', 0x1D:'setVariable',
             0x99:'jump', 0x9D:'if', 0x81:'gotoFrame', 0x83:'getURL',
@@ -207,6 +229,7 @@ def analyse(swf):
     frames = br.u16()
     shapes, sprites, places = {}, {}, []
     as_ops, unsupported, order = {}, {}, []
+    action_blocks = []
     frame_marks = [0]
     bg = 0x000000
     timeline = [{}]     # depth -> record
@@ -276,19 +299,19 @@ def analyse(swf):
         if code in (26,):
             rec = parse_place(body)
             display[rec['depth']] = rec
+            for ev, ac in rec.get('clip', []):
+                action_blocks.append({'kind': 'clip', 'code': ac,
+                                      'frame': len(frames_out) + 1,
+                                      'depth': rec['depth'], 'event': ev,
+                                      'clip': rec.get('name', '')})
         elif code == 28:
             display.pop(struct.unpack_from('<H', body, 0)[0], None)
         elif code == 1:
             frames_out.append({d: dict(r) for d, r in display.items()})
         elif code in (12, 59):
-            br3 = Br(body)
-            while br3.pos < len(body):
-                op = br3.u8()
-                if op == 0: break
-                ln = br3.u16() if op >= 0x80 else 0
-                nm = AS_NAMES.get(op, '0x%02X' % op)
-                as_ops[nm] = as_ops.get(nm, 0) + 1
-                br3.pos += ln
+            action_blocks.append({'kind': 'frame', 'code': body,
+                                  'frame': len(frames_out) + 1,
+                                  'depth': 0, 'event': '', 'clip': ''})
         elif code in (20, 36, 21, 35, 6, 10, 48, 75, 37, 34, 11, 46):
             nm = {20:'DefineBitsLossless', 36:'DefineBitsLossless2', 21:'DefineJPEG',
                   35:'DefineBitsJPEG3', 6:'DefineBits', 10:'DefineFont',
@@ -297,7 +320,7 @@ def analyse(swf):
             unsupported[nm] = unsupported.get(nm, 0) + 1
     if not frames_out:
         frames_out.append({d: dict(r) for d, r in display.items()})
-    return dict(version=ver, size=(w[1]/20.0, w[3]/20.0), fps=fps,
+    return dict(as_blocks=action_blocks, version=ver, size=(w[1]/20.0, w[3]/20.0), fps=fps,
                 frame_count=frames, shapes=shapes, sprites=sprites,
                 frames=frames_out, as_ops=as_ops, unsupported=unsupported, bg=bg)
 
