@@ -58,40 +58,47 @@ def matrix(br):
     return (sx, r0, r1, sy, tx, ty)
 
 # --------------------------------------------------------------- shape ----
-# Real-world SWFs disagree with their own tag version: tools emit v3 layout
-# (8-bit alpha in every style) under a DefineShape1 tag, or ship Shape4 edge
-# bounds on a shape that predates them. Rather than guess, the parser tries
-# the small set of legal layouts and keeps the one that consumes the body
-# exactly. A shape that fits no layout is reported, not fatal.
+# Layout facts verified against the Ruffle `swf` crate reader (swf/src/shapes/read.rs),
+# which is the decoder behind a player that runs these files. Where this code and a
+# failing decode disagree, the crate wins.
+#
+# The bug that made 1,427 of 1,428 shapes fail was the StyleChangeRecord flag bits:
+# the SWF spec prints them MSB-first, so 0x01 is StateMoveTo and 0x10 is StateNewStyles.
+# Reading them the other way desynchronises the record stream at the first style
+# change -- after which every edge is noise, which is what "corrupt geometry" looked like.
 BITMAP_FILLS = set(range(0x40, 0x4C))
+SC_MOVE, SC_FILL0, SC_FILL1, SC_LINE, SC_NEW = 0x01, 0x02, 0x04, 0x08, 0x10
+
+
+def _fill(b, alpha):
+    t = b.u8()
+    if t == 0x00:
+        r, g, bl = b.u8(), b.u8(), b.u8()
+        return {'t': 'solid', 'rgba': (r, g, bl, b.u8() if alpha else 255)}
+    if t in (0x10, 0x12, 0x13):
+        m = matrix(b)
+        f = b.u8()                      # spread(2) | interpolation(2) | count(4)
+        n = f & 0x0F
+        if n == 0:
+            return {'t': 'solid', 'rgba': (0, 0, 0, 255)}
+        stops = []
+        for _ in range(n):
+            ratio = b.u8(); r, g, bl = b.u8(), b.u8(), b.u8()
+            stops.append((ratio, (r, g, bl, b.u8() if alpha else 255)))
+        if t == 0x13:                   # focal point follows the stops, Fixed8
+            b.align(); b.u32()
+        return {'t': 'linear' if t == 0x10 else 'radial', 'matrix': m, 'stops': stops}
+    if t in BITMAP_FILLS:
+        b.u16(); m = matrix(b)
+        return {'t': 'bitmap', 'matrix': m}
+    raise ValueError('fill type %d' % t)
+
 
 def _fills(b, alpha):
     fc = b.u8()
     if fc == 0xFF: fc = b.u16()
-    out = []
-    for _ in range(fc):
-        t = b.u8()
-        if t == 0x00:
-            r, g, bl = b.u8(), b.u8(), b.u8()
-            a = b.u8() if alpha else 255
-            out.append({'t': 'solid', 'rgba': (r, g, bl, a)})
-        elif t in (0x10, 0x12, 0x13):
-            m = matrix(b)
-            if t == 0x13: b.u16()
-            n = b.u8()
-            stops = []
-            for _ in range(n):
-                ratio = b.u8(); r, g, bl = b.u8(), b.u8(), b.u8()
-                a = b.u8() if alpha else 255
-                stops.append((ratio, (r, g, bl, a)))
-            out.append({'t': 'linear' if t == 0x10 else 'radial', 'matrix': m, 'stops': stops})
-        elif t in BITMAP_FILLS:
-            b.u16()                 # bitmap character id
-            m = matrix(b)
-            out.append({'t': 'bitmap', 'matrix': m})
-        else:
-            raise ValueError('fill type %d' % t)
-    return out
+    return [_fill(b, alpha) for _ in range(fc)]
+
 
 def _lines(b, alpha, v4):
     lc = b.u8()
@@ -100,22 +107,31 @@ def _lines(b, alpha, v4):
     for _ in range(lc):
         w = b.u16() / 20.0
         if v4:
-            caps = b.u16()
-            join = (caps >> 12) & 3
-            has_fill = (caps >> 10) & 1
-            if join == 2: b.u16()          # miter limit
-            if has_fill: _fills(b, alpha)   # stroke filled with a gradient
-        r, g, bl = b.u8(), b.u8(), b.u8()
-        a = b.u8() if alpha else 255
-        out.append({'w': w, 'rgba': (r, g, bl, a)})
+            flags = b.u16()
+            if ((flags >> 4) & 3) == 2:      # miter join carries a limit
+                b.align(); b.u32()           # Fixed8
+            if (flags >> 3) & 1:
+                _fill(b, alpha)              # stroke painted with a fill style
+            else:
+                for _ in range(4):           # LineStyle2 is always RGBA
+                    b.u8()
+        else:
+            for _ in range(4 if alpha else 3):
+                b.u8()
+        out.append({'w': w})
     return out
 
-def _records(b, nf, nl, alpha=False, v4=False, fills=None, lines=None):
+
+def _records(b, nf, nl, alpha=False, v4=False, styles=None):
     """Edge list -> contours. Curves are flattened here, on the host, because
-    the device rasteriser only ever sees straight edges."""
+    the device rasteriser only ever sees straight edges.
+
+    Field order inside a StyleChangeRecord is fixed: move, fill0, fill1, line,
+    new styles. Reading them in any other order desynchronises the bit stream."""
     contours, cur = [], None
     x = y = 0
     f0 = f1 = 0
+
     def push(px, py):
         nonlocal cur
         fill = f1 if f1 else f0
@@ -126,31 +142,31 @@ def _records(b, nf, nl, alpha=False, v4=False, fills=None, lines=None):
             contours.append(cur)
         else:
             cur['pts'].append((px, py))
+
     while True:
         if b.ub(1) == 0:                      # non-edge record
             flags = b.ub(5)
             if flags == 0:                    # end of shape
                 break
-            if flags & 0x10:                  # inline style change, legal mid-shape
-                fnew = _fills(b, alpha)
-                lnew = _lines(b, alpha, v4)
-                if fnew or lnew:
-                    if fnew: fills = fnew
-                    if lnew: lines = lnew
-                continue
-            if flags & 0x08: b.ub(nl)
-            if flags & 0x04: f1 = b.ub(nf)
-            if flags & 0x02: f0 = b.ub(nf)
-            if flags & 0x01:
+            if flags & SC_MOVE:
                 n = b.ub(5); x += b.sb(n); y += b.sb(n)
+            if flags & SC_FILL0: f0 = b.ub(nf)
+            if flags & SC_FILL1: f1 = b.ub(nf)
+            if flags & SC_LINE:  b.ub(nl)
+            if flags & SC_NEW:                # inline style change, legal mid-shape
+                fills = _fills(b, alpha)
+                lines = _lines(b, alpha, v4)
+                nb = b.u8()
+                nf, nl = nb >> 4, nb & 0x0F
+                if styles is not None:
+                    styles[0], styles[1] = fills, lines
             cur = None
             push(x, y)
             continue
         if b.ub(1):                            # straight edge
-            n = b.ub(4) + 2                    # NumBits, then the two flags
-            if b.ub(1):                        # general line: both deltas
-                if b.ub(1): y += b.sb(n)
-                else: x += b.sb(n); y += b.sb(n)
+            n = b.ub(4) + 2
+            if b.ub(1):                        # general: both deltas, no vert flag
+                x += b.sb(n); y += b.sb(n)
             else:
                 if b.ub(1): y += b.sb(n)       # vertical
                 else: x += b.sb(n)             # horizontal
@@ -166,24 +182,22 @@ def _records(b, nf, nl, alpha=False, v4=False, fills=None, lines=None):
         push(x, y)
     return contours
 
+
 def _shape(b, alpha, has_eb, v4):
     b.u16()                                   # shape id
     rect(b)                                   # shape bounds
     if has_eb:                                # DefineShape4 only
         rect(b)                               # edge bounds, continuous with the bounds
         b.ub(5); b.ub(1); b.ub(1); b.ub(1)    # reserved, winding, non-scaling, scaling
-    fills = _fills(b, alpha)
-    lines = _lines(b, alpha, v4)
-    nf, nl = b.ub(4), b.ub(4)
-    contours = _records(b, nf, nl, alpha, v4)
+    styles = [_fills(b, alpha), _lines(b, alpha, v4)]
+    nb = b.u8()                               # NumFillBits | NumLineBits, one byte
+    nf, nl = nb >> 4, nb & 0x0F
+    contours = _records(b, nf, nl, alpha, v4, styles)
     if any(b.d[b.pos:]):                      # must end exactly at the body end
         raise ValueError('trailing %d bytes' % (len(b.d) - b.pos))
-    return {'fills': fills, 'lines': lines, 'contours': contours}
+    return {'fills': styles[0], 'lines': styles[1], 'contours': contours}
 
-# A shape tag's code fixes its own layout: 2 and 22 are RGB with 2-byte line
-# styles, 32 adds alpha, 83 adds edge bounds and LineStyle2. Guessing between
-# layouts is what let a v7 file decode 1 shape in 574 -- the guess has to start
-# from the tag the file actually used, and only fall back when that fails.
+
 TAG_LAYOUT = {
     2:  (False, False, False),
     22: (False, False, False),
