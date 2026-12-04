@@ -382,8 +382,10 @@ def build_frame(frame, movie, scale, canvas, max_paths):
     mx, my = movie['size'][0], movie['size'][1]
     s = min(cw / max(mx, 1), ch / max(my, 1)) if scale is None else scale
     # view: twips -> pixels, centred
-    view = (s / 20.0, 0, 0, s / 20.0,
-            (cw - mx * s) / 2, (ch - my * s) / 2)
+    # Shape points are kept in pixels (twips / 20 during parsing), so the
+    # view matrix is a plain pixel-space fit; the per-path matrix carries the
+    # placement translation in pixels too.
+    view = (s, 0, 0, s, (cw - mx * s) / 2, (ch - my * s) / 2)
     view = tuple(int(round(v * 65536)) for v in view)
     styles, paths, style_of = [], [], {}
     for depth in sorted(frame):
@@ -393,7 +395,7 @@ def build_frame(frame, movie, scale, canvas, max_paths):
         if not shape: continue
         m = rec.get('m', (1, 0, 0, 1, 0, 0))
         xf = (int(m[0]*65536), int(m[1]*65536), int(m[2]*65536),
-              int(m[3]*65536), int(round(m[4]*20*65536)), int(round(m[5]*20*65536)))
+              int(m[3]*65536), int(round(m[4]*65536)), int(round(m[5]*65536)))
         for ci, con in enumerate(shape['contours']):
             fi = con['fill']
             if fi is None or fi == 0 or fi > len(shape['fills']): continue
