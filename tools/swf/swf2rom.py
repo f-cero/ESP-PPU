@@ -171,7 +171,7 @@ def _shape(b, alpha, has_eb, v4):
     rect(b)                                   # shape bounds
     if has_eb:                                # DefineShape4 only
         rect(b)                               # edge bounds, continuous with the bounds
-        b.u8()                                # reserved(5) + winding/non-scaling/scaling
+        b.ub(5); b.ub(1); b.ub(1); b.ub(1)    # reserved, winding, non-scaling, scaling
     fills = _fills(b, alpha)
     lines = _lines(b, alpha, v4)
     nf, nl = b.ub(4), b.ub(4)
@@ -180,7 +180,35 @@ def _shape(b, alpha, has_eb, v4):
         raise ValueError('trailing %d bytes' % (len(b.d) - b.pos))
     return {'fills': fills, 'lines': lines, 'contours': contours}
 
-def parse_shape(br, version):
+# A shape tag's code fixes its own layout: 2 and 22 are RGB with 2-byte line
+# styles, 32 adds alpha, 83 adds edge bounds and LineStyle2. Guessing between
+# layouts is what let a v7 file decode 1 shape in 574 -- the guess has to start
+# from the tag the file actually used, and only fall back when that fails.
+TAG_LAYOUT = {
+    2:  (False, False, False),
+    22: (False, False, False),
+    32: (True,  False, False),
+    83: (True,  True,  True),
+}
+
+
+def parse_shape(br, version, tag=None):
+    if tag in TAG_LAYOUT:
+        alpha, has_eb, v4 = TAG_LAYOUT[tag]
+        before = (br.pos, br.bit)
+        b = Br(br.d, br.pos)
+        try:
+            r = _shape(b, alpha, has_eb, v4)
+            r['layout'] = {'alpha': alpha, 'edge_bounds': has_eb, 'linestyle2': v4,
+                           'id_skipped': False, 'from_tag': True}
+            br.pos, br.bit = b.pos, b.bit
+            return r
+        except Exception as e:
+            br.pos, br.bit = before
+    return _probe_shape(br, version)
+
+
+def _probe_shape(br, version):
     # A DefineShape body begins with the ShapeId as a plain u16, and only then
     # does the RECT start. Reading the body from its first byte puts the id's
     # low byte where the RECT's nBits belongs, which fails every layout -- that
@@ -301,7 +329,7 @@ def analyse(swf):
                 return
             if code in (2, 22, 32, 83):
                 v = {2: 1, 22: 2, 32: 3, 83: 4}[code]
-                s = parse_shape(Br(body), v)
+                s = parse_shape(Br(body), v, code)
                 shape_bank[len(shape_bank) + 1000 * v] = s
             elif code == 9:
                 bg = (body[0] << 16) | (body[1] << 8) | body[2]
@@ -342,7 +370,7 @@ def analyse(swf):
             if code == 0: return
             if code in (2, 22, 32, 83):
                 v = {2: 1, 22: 2, 32: 3, 83: 4}[code]
-                s = parse_shape(Br(body), v)
+                s = parse_shape(Br(body), v, code)
                 sid = struct.unpack_from('<H', body, 0)[0]
                 shapes[sid] = s
             elif code == 39:
