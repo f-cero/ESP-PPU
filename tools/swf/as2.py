@@ -753,7 +753,7 @@ def emit_c(blocks, src_name='movie.swf'):
     # name -> function dispatch, so a movie's own functions are callable
     out.append('static msv swf_dispatch(msv name, int argc)')
     out.append('{')
-    out.append('    (void)argc;')
+    out.append('    (void)name; (void)argc;')
     for nm, idx, _n in table:
         if nm:
             out.append('    if (name.s && strcmp(name.s, "%s") == 0) return swf_fn_%d();'
