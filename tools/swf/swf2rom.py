@@ -58,100 +58,136 @@ def matrix(br):
     return (sx, r0, r1, sy, tx, ty)
 
 # --------------------------------------------------------------- shape ----
-def parse_shape(br, version):
-    br.u16()                      # shape id
-    rect(br)                      # bounds
-    fills, lines = [], []
+# Real-world SWFs disagree with their own tag version: tools emit v3 layout
+# (8-bit alpha in every style) under a DefineShape1 tag, or ship Shape4 edge
+# bounds on a shape that predates them. Rather than guess, the parser tries
+# the small set of legal layouts and keeps the one that consumes the body
+# exactly. A shape that fits no layout is reported, not fatal.
+BITMAP_FILLS = set(range(0x40, 0x4C))
 
-    def style_arrays():
-        nonlocal fills, lines
-        fc = br.u8()
-        if fc == 0xFF: fc = br.u16()
-        fills = []
-        for _ in range(fc):
-            t = br.u8()
-            if t == 0x00:
-                r, g, b = br.u8(), br.u8(), br.u8()
-                a = br.u8() if version >= 3 else 255
-                fills.append({'t': 'solid', 'rgba': (r, g, b, a)})
-            elif t in (0x10, 0x12, 0x13):
-                m = matrix(br)
-                if t == 0x13: br.u16()
-                n = br.u8()
-                stops = []
-                for _ in range(n):
-                    ratio = br.u8()
-                    r, g, b = br.u8(), br.u8(), br.u8()
-                    a = br.u8() if version >= 3 else 255
-                    stops.append((ratio, (r, g, b, a)))
-                fills.append({'t': 'linear' if t == 0x10 else 'radial',
-                              'matrix': m, 'stops': stops})
-            else:
-                raise ValueError('fill type %d' % t)
-        lc = br.u8()
-        if lc == 0xFF: lc = br.u16()
-        lines = []
-        for _ in range(lc):
-            w = br.u16() / 20.0
-            if version >= 4:
-                br.ub(2)
-                if br.ub(1):
-                    pass
-            r, g, b = br.u8(), br.u8(), br.u8()
-            a = br.u8() if version >= 3 else 255
-            lines.append({'w': w, 'rgba': (r, g, b, a)})
-
-    style_arrays()
-    nfill, nline = br.ub(4), br.ub(4)
-    contours = []      # list of dict(fill=..., pts=[...])
-    cur = None
-    x = y = 0.0
-    fill1 = fill0 = None
-
-    def new_contour(fill):
-        nonlocal cur
-        cur = {'fill': fill, 'pts': [(x, y)]}
-        contours.append(cur)
-
-    while True:
-        if br.ub(1) == 0:
-            st = br.ub(5)
-            if st == 0:            # all-zero state: end of shape
-                break
-            if st & 0x10:
-                style_arrays()
-                nfill, nline = br.ub(4), br.ub(4)
-            if st & 0x08: br.ub(nline)              # line style index
-            if st & 0x04: fill1 = br.ub(nfill) if nfill else None
-            if st & 0x02: fill0 = br.ub(nfill) if nfill else None
-            if st & 0x01:
-                nb = br.ub(5)
-                x += br.sb(nb) / 20.0
-                y += br.sb(nb) / 20.0
-                new_contour(fill1)
+def _fills(b, alpha):
+    fc = b.u8()
+    if fc == 0xFF: fc = b.u16()
+    out = []
+    for _ in range(fc):
+        t = b.u8()
+        if t == 0x00:
+            r, g, bl = b.u8(), b.u8(), b.u8()
+            a = b.u8() if alpha else 255
+            out.append({'t': 'solid', 'rgba': (r, g, bl, a)})
+        elif t in (0x10, 0x12, 0x13):
+            m = matrix(b)
+            if t == 0x13: b.u16()
+            n = b.u8()
+            stops = []
+            for _ in range(n):
+                ratio = b.u8(); r, g, bl = b.u8(), b.u8(), b.u8()
+                a = b.u8() if alpha else 255
+                stops.append((ratio, (r, g, bl, a)))
+            out.append({'t': 'linear' if t == 0x10 else 'radial', 'matrix': m, 'stops': stops})
+        elif t in BITMAP_FILLS:
+            b.u16()                 # bitmap character id
+            m = matrix(b)
+            out.append({'t': 'bitmap', 'matrix': m})
         else:
-            if br.ub(1):
-                nb = br.ub(4) + 2
-                gl, vv, hh = br.ub(1), br.ub(1), br.ub(1)
-                if gl:      dx, dy = br.sb(nb), br.sb(nb)
-                elif vv:    dx, dy = 0, br.sb(nb)
-                else:       dx, dy = br.sb(nb), 0
-                x += dx / 20.0; y += dy / 20.0
-                if cur is None: new_contour(fill1)
-                cur['pts'].append((x, y))
-            else:
-                nb = br.ub(4) + 2
-                cx = x + br.sb(nb) / 20.0; cy = y + br.sb(nb) / 20.0
-                ax = cx + br.sb(nb) / 20.0; ay = cy + br.sb(nb) / 20.0
-                if cur is None: new_contour(fill1)
-                for i in range(1, 9):          # fixed 8-segment flattening
-                    t = i / 8.0
-                    px = (1-t)**2*x + 2*(1-t)*t*cx + t*t*ax
-                    py = (1-t)**2*y + 2*(1-t)*t*cy + t*t*ay
-                    cur['pts'].append((px, py))
-                x, y = ax, ay
-    br.align()
+            raise ValueError('fill type %d' % t)
+    return out
+
+def _lines(b, alpha, v4):
+    lc = b.u8()
+    if lc == 0xFF: lc = b.u16()
+    out = []
+    for _ in range(lc):
+        w = b.u16() / 20.0
+        if v4:
+            caps = b.u16()
+            join = (caps >> 12) & 3
+            has_fill = (caps >> 10) & 1
+            if join == 2: b.u16()          # miter limit
+            if has_fill: _fills(b, alpha)   # stroke filled with a gradient
+        r, g, bl = b.u8(), b.u8(), b.u8()
+        a = b.u8() if alpha else 255
+        out.append({'w': w, 'rgba': (r, g, bl, a)})
+    return out
+
+def _records(b, nf, nl):
+    """Edge list -> contours. Curves are flattened here, on the host, because
+    the device rasteriser only ever sees straight edges."""
+    contours, cur = [], None
+    x = y = 0
+    f0 = f1 = 0
+    def push(px, py):
+        nonlocal cur
+        fill = f1 if f1 else f0
+        if not fill:
+            return
+        if cur is None or cur['fill'] != fill - 1:
+            cur = {'fill': fill - 1, 'pts': [(px, py)]}
+            contours.append(cur)
+        else:
+            cur['pts'].append((px, py))
+    while True:
+        if b.ub(1) == 0:                      # non-edge record
+            flags = b.ub(5)
+            if flags == 0:                    # end of shape
+                break
+            if flags & 0x10:
+                raise ValueError('newstyles')
+            if flags & 0x08: b.ub(nl)
+            if flags & 0x04: f1 = b.ub(nf)
+            if flags & 0x02: f0 = b.ub(nf)
+            if flags & 0x01:
+                n = b.ub(5); x += b.sb(n); y += b.sb(n)
+            cur = None
+            push(x, y)
+            continue
+        if b.ub(1):                            # straight edge
+            f = b.ub(4)
+            n = b.ub(4) + 2
+            if f & 0x08: x += b.sb(n); y += b.sb(n)
+            elif f & 0x04: y += b.sb(n)
+            else: x += b.sb(n)
+        else:                                  # quadratic edge
+            n = b.ub(4) + 2
+            cx = x + b.sb(n); cy = y + b.sb(n)
+            ax = cx + b.sb(n); ay = cy + b.sb(n)
+            for t in (0.25, 0.5, 0.75):
+                u = 1.0 - t
+                push(u * u * x + 2 * u * t * cx + t * t * ax,
+                     u * u * y + 2 * u * t * cy + t * t * ay)
+            x, y = ax, ay
+        push(x, y)
+    return contours
+
+def _shape(b, alpha, has_eb, v4):
+    b.u16()                                   # shape id
+    rect(b)                                   # shape bounds
+    if has_eb:                                # DefineShape4 only
+        b.align(); rect(b); b.align(); b.u8()
+    fills = _fills(b, alpha)
+    lines = _lines(b, alpha, v4)
+    nf, nl = b.ub(4), b.ub(4)
+    contours = _records(b, nf, nl)
+    if any(b.d[b.pos:]):                      # must end exactly at the body end
+        raise ValueError('trailing %d bytes' % (len(b.d) - b.pos))
     return {'fills': fills, 'lines': lines, 'contours': contours}
+
+def parse_shape(br, version):
+    start = br.pos
+    last = None
+    for alpha in (False, True):
+        for has_eb in (version >= 4, version < 4):
+            for v4 in (version >= 4, version < 4):
+                b = Br(br.d, start)
+                try:
+                    r = _shape(b, alpha, has_eb, v4)
+                except Exception as e:
+                    last = e
+                    continue
+                r['layout'] = {'alpha': alpha, 'edge_bounds': has_eb, 'linestyle2': v4}
+                br.pos, br.bit = b.pos, b.bit
+                return r
+    return {'fills': [], 'lines': [], 'contours': [], 'layout': None, 'failed': str(last)}
 
 # ---------------------------------------------------------------- tags ----
 def tags(data, start, end):
@@ -230,10 +266,19 @@ def analyse(swf):
     shapes, sprites, places = {}, {}, []
     as_ops, unsupported, order = {}, {}, []
     action_blocks = []
+    place_errors = []
     frame_marks = [0]
     bg = 0x000000
     timeline = [{}]     # depth -> record
     p = br.pos
+    def safe_place(body):
+        # A truncated PlaceObject2 must cost one sprite, not the whole import.
+        try:
+            return parse_place(body)
+        except Exception:
+            place_errors.append(1)
+            return None
+
     def walk(start, end, timeline, shape_bank):
         p = start
         for code, body in tags(raw, start, end):
@@ -250,8 +295,8 @@ def analyse(swf):
                 br2 = Br(body); br2.u16(); fc = br2.u16()
                 sprites[sid] = ('sprite', body, br2.pos, fc)
             elif code == 26:
-                rec = parse_place(body)
-                timeline[rec['depth']] = rec
+                rec = safe_place(body)
+                if rec is not None: timeline[rec['depth']] = rec
             elif code == 28:
                 d = struct.unpack_from('<H', body, 0)[0]
                 timeline.pop(d, None)
@@ -297,9 +342,10 @@ def analyse(swf):
     for code, body in tags(raw, br.pos, len(raw)):
         if code == 0: break
         if code in (26,):
-            rec = parse_place(body)
-            display[rec['depth']] = rec
-            for ev, ac in rec.get('clip', []):
+            rec = safe_place(body)
+            if rec is not None:
+                display[rec['depth']] = rec
+            for ev, ac in (rec or {}).get('clip', []):
                 action_blocks.append({'kind': 'clip', 'code': ac,
                                       'frame': len(frames_out) + 1,
                                       'depth': rec['depth'], 'event': ev,
@@ -320,7 +366,7 @@ def analyse(swf):
             unsupported[nm] = unsupported.get(nm, 0) + 1
     if not frames_out:
         frames_out.append({d: dict(r) for d, r in display.items()})
-    return dict(as_blocks=action_blocks, version=ver, size=(w[1]/20.0, w[3]/20.0), fps=fps,
+    return dict(place_errors=len(place_errors), as_blocks=action_blocks, version=ver, size=(w[1]/20.0, w[3]/20.0), fps=fps,
                 frame_count=frames, shapes=shapes, sprites=sprites,
                 frames=frames_out, as_ops=as_ops, unsupported=unsupported, bg=bg)
 

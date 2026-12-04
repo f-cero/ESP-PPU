@@ -426,6 +426,8 @@ __attribute__((weak)) msv ms_rand(msv n) { (void)n; return ms_num(0.0); }
 __attribute__((weak)) msv ms_time(void) { return ms_num(0.0); }
 __attribute__((weak)) msv ms_frame(void) { return ms_num(1.0); }
 __attribute__((weak)) void ms_trace(msv v) { (void)v; }
+/* dynamic name: routed through the module's own table when linked */
+static void ms_set_obj(msv k, msv v) { ms_set(ms_undef(), k, v); }
 """
 
 EV_IDS = {'load': 1, 'release': 2, 'rollOver': 4, 'rollOut': 8,
@@ -447,7 +449,7 @@ def emit_c(blocks, src_name='movie.swf'):
         fn = base if used[base] == 1 else '%s_%d' % (base, used[base])
         try:
             body = b.translate()
-        except Bad as e:
+        except Exception as e:
             body = '    /* not translated: %s */' % e
             b.unsupported['decode-error'] = 1
         funcs.append((b, fn, body))
@@ -485,18 +487,19 @@ def emit_c(blocks, src_name='movie.swf'):
     out.append('/* called once per displayed frame with the current 1-based frame */')
     out.append('void swf_on_frame(int f)')
     out.append('{')
-    out.append('    switch (f) {')
+    by_frame = {}
     for b, fn, _ in funcs:
         if b.kind == 'frame':
-            out.append('    case %d: %s(); break;' % (b.frame, fn))
-    out.append('    default: break;')
-    out.append('    }')
+            by_frame.setdefault(b.frame, []).append(fn)
+    for f in sorted(by_frame):
+        out.append('    if (f == %d) { %s }' % (f, ' '.join('%s();' % n for n in by_frame[f])))
     out.append('}')
     out.append('')
     out.append('/* called from the input path: depth is the sprite depth,')
     out.append('   ev one of SWF_EV_* */')
     out.append('void swf_on_clip(int depth, int ev)')
     out.append('{')
+    out.append('    (void)depth; (void)ev;')
     for b, fn, _ in funcs:
         if b.kind == 'clip':
             out.append('    if (depth == %d && ev == %d) { %s(); }'
