@@ -46,8 +46,8 @@ def rect(br):
     return x0, x1, y0, y1
 
 def matrix(br):
-    """SWF MATRIX -> (a,b,c,d,e,f); x' = a*x + c*y + e ; y' = b*x + d*y + f."""
-    br.align()
+    """SWF MATRIX -> (a,b,c,d,e,f); x' = a*x + c*y + e ; y' = b*x + d*y + f.
+    Bit packed: no alignment on entry or exit."""
     sx = sy = 1.0; r0 = r1 = 0.0; tx = ty = 0.0
     if br.ub(1):
         n = br.ub(5); sx = br.sb(n) / 65536.0; sy = br.sb(n) / 65536.0
@@ -110,7 +110,7 @@ def _lines(b, alpha, v4):
         out.append({'w': w, 'rgba': (r, g, bl, a)})
     return out
 
-def _records(b, nf, nl):
+def _records(b, nf, nl, alpha=False, v4=False, fills=None, lines=None):
     """Edge list -> contours. Curves are flattened here, on the host, because
     the device rasteriser only ever sees straight edges."""
     contours, cur = [], None
@@ -131,8 +131,13 @@ def _records(b, nf, nl):
             flags = b.ub(5)
             if flags == 0:                    # end of shape
                 break
-            if flags & 0x10:
-                raise ValueError('newstyles')
+            if flags & 0x10:                  # inline style change, legal mid-shape
+                fnew = _fills(b, alpha)
+                lnew = _lines(b, alpha, v4)
+                if fnew or lnew:
+                    if fnew: fills = fnew
+                    if lnew: lines = lnew
+                continue
             if flags & 0x08: b.ub(nl)
             if flags & 0x04: f1 = b.ub(nf)
             if flags & 0x02: f0 = b.ub(nf)
@@ -142,11 +147,13 @@ def _records(b, nf, nl):
             push(x, y)
             continue
         if b.ub(1):                            # straight edge
-            f = b.ub(4)
-            n = b.ub(4) + 2
-            if f & 0x08: x += b.sb(n); y += b.sb(n)
-            elif f & 0x04: y += b.sb(n)
-            else: x += b.sb(n)
+            n = b.ub(4) + 2                    # NumBits, then the two flags
+            if b.ub(1):                        # general line: both deltas
+                if b.ub(1): y += b.sb(n)
+                else: x += b.sb(n); y += b.sb(n)
+            else:
+                if b.ub(1): y += b.sb(n)       # vertical
+                else: x += b.sb(n)             # horizontal
         else:                                  # quadratic edge
             n = b.ub(4) + 2
             cx = x + b.sb(n); cy = y + b.sb(n)
@@ -163,19 +170,26 @@ def _shape(b, alpha, has_eb, v4):
     b.u16()                                   # shape id
     rect(b)                                   # shape bounds
     if has_eb:                                # DefineShape4 only
-        b.align(); rect(b); b.align(); b.u8()
+        rect(b)                               # edge bounds, continuous with the bounds
+        b.u8()                                # reserved(5) + winding/non-scaling/scaling
     fills = _fills(b, alpha)
     lines = _lines(b, alpha, v4)
     nf, nl = b.ub(4), b.ub(4)
-    contours = _records(b, nf, nl)
+    contours = _records(b, nf, nl, alpha, v4)
     if any(b.d[b.pos:]):                      # must end exactly at the body end
         raise ValueError('trailing %d bytes' % (len(b.d) - b.pos))
     return {'fills': fills, 'lines': lines, 'contours': contours}
 
 def parse_shape(br, version):
-    start = br.pos
+    # A DefineShape body begins with the ShapeId as a plain u16, and only then
+    # does the RECT start. Reading the body from its first byte puts the id's
+    # low byte where the RECT's nBits belongs, which fails every layout -- that
+    # is one bug, not a protected file. Skip the id, and keep the unskipped start
+    # as a fallback for files that really do lead with geometry.
+    base = br.pos
     last = None
-    for alpha in (False, True):
+    for start in (base, base + 2):
+      for alpha in (False, True):
         for has_eb in (version >= 4, version < 4):
             for v4 in (version >= 4, version < 4):
                 b = Br(br.d, start)
@@ -184,7 +198,8 @@ def parse_shape(br, version):
                 except Exception as e:
                     last = e
                     continue
-                r['layout'] = {'alpha': alpha, 'edge_bounds': has_eb, 'linestyle2': v4}
+                r['layout'] = {'alpha': alpha, 'edge_bounds': has_eb, 'linestyle2': v4,
+                               'id_skipped': start != base}
                 br.pos, br.bit = b.pos, b.bit
                 return r
     return {'fills': [], 'lines': [], 'contours': [], 'layout': None, 'failed': str(last)}
