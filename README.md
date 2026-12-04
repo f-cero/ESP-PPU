@@ -29,6 +29,7 @@ to game code.
 | **Tile backgrounds** | 2/4/8 bpp 8×8 tiles, SNES-format 16-bit map entries (tile / palette / flips / priority), per-axis scroll, **HDMA-style per-scanline scroll tables** |
 | **Sprites (OAM)** | 8–64 px, 4/8 bpp, H/V flip, per-sprite priority, **affine (rotating) sprites** via per-scanline incremental transform |
 | **Affine layers** | SNES Mode 7-class: per-scanline matrix table, **QFA quarter-fill affine** (render 160×120, arithmetic-free 2× upscale), mip chain with per-row LOD selection, per-scanline perspective floors, alpha-key |
+| **Vector layer** | Scanline polygon fill, nonzero/even-odd, gradients, per-path matrices, 4×4 dithered coverage — no per-pixel multiply |
 | **Raster effects** | Per-scanline palette rows, per-line matrix overrides, wobble/water/barrel-roll (all just different row-matrix tables), windows, mosaic, brightness fade |
 | **Colour math** | RGB565 saturating add / subtract / half modes with per-layer enable masks, backdrop colour |
 | **Platform** | Hardware-agnostic core, capability **autodetection**, SPI **link protocol** with CRC, host build with unit tests in CI |

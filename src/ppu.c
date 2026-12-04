@@ -58,9 +58,13 @@ static uint8_t mode_n_affine(uint8_t mode)
 
 size_t ppu16_mem_required(const ppu16_config_t *cfg)
 {
-    if (!cfg || !(cfg->flags & PPU16_CF_QFA_SCRATCH)) return 0;
-    /* Half-resolution RGB565 scratch for the full-QFA fast path.        */
-    return ((size_t)(cfg->width  + 1) / 2) * ((size_t)(cfg->height + 1) / 2) * 2;
+    size_t n = 0;
+    if (!cfg) return 0;
+    if (cfg->flags & PPU16_CF_QFA_SCRATCH)
+        n += ((size_t)(cfg->width + 1) / 2) * ((size_t)(cfg->height + 1) / 2) * 2;
+    if (cfg->flags & PPU16_CF_VECTOR)
+        n += ppu16_vec_mem_required(cfg->width, cfg->height);
+    return n;
 }
 
 ppu16_err_t ppu16_init(ppu16_t *p, const ppu16_config_t *cfg,
@@ -88,6 +92,20 @@ ppu16_err_t ppu16_init(ppu16_t *p, const ppu16_config_t *cfg,
         /* Align the scratch to 4 bytes for the SWAR doubling pass.      */
         uintptr_t a = ((uintptr_t)arena + 3u) & ~(uintptr_t)3u;
         p->qfa_buf = (uint16_t *)a;
+    }
+
+    if (cfg->flags & PPU16_CF_VECTOR) {
+        size_t qfa = (cfg->flags & PPU16_CF_QFA_SCRATCH) ? ppu16_mem_required(
+            &(ppu16_config_t){ .width = cfg->width, .height = cfg->height,
+                               .flags = PPU16_CF_QFA_SCRATCH }) : 0;
+        uint8_t *a = (uint8_t *)arena + qfa;
+        a = (uint8_t *)(((uintptr_t)a + 3u) & ~(uintptr_t)3u);
+        p->vedge = (ppu16_vec_edge_t *)a;
+        p->vedge_cap = PPU16_MAX_VEC_EDGES;
+        a += (size_t)PPU16_MAX_VEC_EDGES * sizeof(ppu16_vec_edge_t);
+        p->vbucket = (int16_t *)a;
+        a += ((size_t)cfg->height * 4u + 1u) * sizeof(int16_t);
+        p->vcov = a;
     }
     return PPU16_OK;
 }
@@ -185,6 +203,7 @@ static inline uint16_t apply_cmath(const ppu16_t *p, uint16_t c, uint16_t below)
 #define KIND_BG   0u
 #define KIND_AFF  1u
 #define KIND_SPR  2u
+#define KIND_VEC  3u
 
 typedef struct {
     uint8_t kind, idx, priority;
@@ -197,9 +216,13 @@ typedef struct {
 void ppu16_render_line(ppu16_t *p, int y, uint16_t *dst)
 {
     const int W = p->cfg.width;
-    drawable_t draws[PPU16_MAX_BG + PPU16_MAX_AFFINE + PPU16_MAX_SPRITES];
+    drawable_t draws[PPU16_MAX_BG + PPU16_MAX_AFFINE + PPU16_MAX_SPRITES + 1];
     int n_draws = 0;
     int i;
+
+    /* The vector layer rebuilds once per frame; y == 0 is the hook for
+     * callers driving ppu16_render_line directly.                      */
+    if (y == 0 && p->vec.enabled) ppu16_vec_build(p);
 
     build_win_masks(p, y);
 
@@ -222,6 +245,10 @@ void ppu16_render_line(ppu16_t *p, int y, uint16_t *dst)
         if (y < L->dest_y || y >= L->dest_y + L->dest_h) continue;
         draws[n_draws].kind = KIND_AFF; draws[n_draws].idx = (uint8_t)i;
         draws[n_draws].priority = L->priority; n_draws++;
+    }
+    if (p->vec.enabled && p->vec.paths && p->vec.path_count) {
+        draws[n_draws].kind = KIND_VEC; draws[n_draws].idx = 0;
+        draws[n_draws].priority = p->vec.priority; n_draws++;
     }
     for (i = 0; i < (int)p->oam_count; i++) {
         const ppu16_oam_entry_t *s = &p->oam[i];
@@ -252,6 +279,9 @@ void ppu16_render_line(ppu16_t *p, int y, uint16_t *dst)
         } else if (d->kind == KIND_AFF) {
             ppu16_affine_render_span(p, &p->affine[d->idx], y);
             x0 = p->span_x0; x1 = p->span_x1;
+        } else if (d->kind == KIND_VEC) {
+            ppu16_vec_render_span(p, y);
+            x0 = p->span_x0; x1 = p->span_x1;
         } else {
             ppu16_spr_render_span(p, &p->oam[d->idx], y);
             x0 = p->span_x0; x1 = p->span_x1;
@@ -272,6 +302,7 @@ void ppu16_render_line(ppu16_t *p, int y, uint16_t *dst)
         const uint8_t kind = d->kind, idx = d->idx;
         uint8_t win_bits = 0;
         if (kind == KIND_BG)        win_bits = p->bg[idx].win_bits;
+        else if (kind == KIND_VEC)  win_bits = p->vec.win_bits;
         else if (kind == KIND_AFF)  win_bits = p->affine[idx].win_bits;
         else                        win_bits = p->oam[idx].win_bits;
         const bool blend = (p->fx.cmath_mode != PPU16_CM_OFF) &&
@@ -298,6 +329,7 @@ static int qfa_fast_ok(const ppu16_t *p)
 {
     if (!(p->cfg.flags & PPU16_CF_QFA_SCRATCH) || !p->qfa_buf) return 0;
     if (p->n_bg != 0 || p->oam_count != 0) return 0;
+    if (p->vec.enabled) return 0;              /* vector path is its own */
     if (p->n_affine != 1) return 0;
     const ppu16_affine_t *L = &p->affine[0];
     if (!L->rowmat) return 0;

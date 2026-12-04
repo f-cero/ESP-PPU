@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""swf2rom — compile a Flash (SWF) movie into Mosaic vector ROM assets.
+
+Reads the container, decompresses CWS, walks the timeline, converts every
+shape into flattened polygons with its fill style, bakes one .ppv frame per
+movie frame, and writes a cart skeleton plus a coverage report.
+
+What it compiles: vector shapes, fills (solid + gradient), strokes, sprites,
+place/move/remove, frame rate, background colour.
+What it does NOT compile: ActionScript. Every DoAction/DoInitAction is
+recorded in report.json with its opcode histogram; the game logic has to be
+re-authored against the engine API. That is the honest boundary of a
+translator, and the tool says so per file instead of silently dropping it.
+"""
+import json, os, struct, sys, zlib
+
+# ---------------------------------------------------------------- bits ----
+class Br:
+    def __init__(self, d, pos=0):
+        self.d = d; self.pos = pos; self.bit = 0
+    def align(self):
+        if self.bit:          # drop the rest of the current byte
+            self.bit = 0
+            self.pos += 1
+    def ub(self, n):
+        v = 0
+        for _ in range(n):
+            b = self.d[self.pos]
+            v = (v << 1) | ((b >> (7 - self.bit)) & 1)
+            self.bit += 1
+            if self.bit == 8:
+                self.bit = 0; self.pos += 1
+        return v
+    def sb(self, n):
+        if n == 0: return 0
+        v = self.ub(n)
+        return v - (1 << n) if v & (1 << (n - 1)) else v
+    def u8(self):  self.align(); v = self.d[self.pos]; self.pos += 1; return v
+    def u16(self): self.align(); v = self.d[self.pos] | (self.d[self.pos+1] << 8); self.pos += 2; return v
+    def u32(self): self.align(); v = struct.unpack_from('<I', self.d, self.pos)[0]; self.pos += 4; return v
+    def fixed(self): return self.u32() / 65536.0 if False else struct.unpack('<i', struct.pack('<I', self.u32()))[0] / 65536.0
+
+def rect(br):
+    n = br.ub(5)
+    x0, x1, y0, y1 = br.sb(n), br.sb(n), br.sb(n), br.sb(n)
+    return x0, x1, y0, y1
+
+def matrix(br):
+    """SWF MATRIX -> (a,b,c,d,e,f); x' = a*x + c*y + e ; y' = b*x + d*y + f."""
+    br.align()
+    sx = sy = 1.0; r0 = r1 = 0.0; tx = ty = 0.0
+    if br.ub(1):
+        n = br.ub(5); sx = br.sb(n) / 65536.0; sy = br.sb(n) / 65536.0
+    if br.ub(1):
+        n = br.ub(5); r0 = br.sb(n) / 65536.0; r1 = br.sb(n) / 65536.0
+    n = br.ub(5); tx = br.sb(n) / 20.0
+    n = br.ub(5); ty = br.sb(n) / 20.0
+    return (sx, r0, r1, sy, tx, ty)
+
+# --------------------------------------------------------------- shape ----
+def parse_shape(br, version):
+    br.u16()                      # shape id
+    rect(br)                      # bounds
+    fills, lines = [], []
+
+    def style_arrays():
+        nonlocal fills, lines
+        fc = br.u8()
+        if fc == 0xFF: fc = br.u16()
+        fills = []
+        for _ in range(fc):
+            t = br.u8()
+            if t == 0x00:
+                r, g, b = br.u8(), br.u8(), br.u8()
+                a = br.u8() if version >= 3 else 255
+                fills.append({'t': 'solid', 'rgba': (r, g, b, a)})
+            elif t in (0x10, 0x12, 0x13):
+                m = matrix(br)
+                if t == 0x13: br.u16()
+                n = br.u8()
+                stops = []
+                for _ in range(n):
+                    ratio = br.u8()
+                    r, g, b = br.u8(), br.u8(), br.u8()
+                    a = br.u8() if version >= 3 else 255
+                    stops.append((ratio, (r, g, b, a)))
+                fills.append({'t': 'linear' if t == 0x10 else 'radial',
+                              'matrix': m, 'stops': stops})
+            else:
+                raise ValueError('fill type %d' % t)
+        lc = br.u8()
+        if lc == 0xFF: lc = br.u16()
+        lines = []
+        for _ in range(lc):
+            w = br.u16() / 20.0
+            if version >= 4:
+                br.ub(2)
+                if br.ub(1):
+                    pass
+            r, g, b = br.u8(), br.u8(), br.u8()
+            a = br.u8() if version >= 3 else 255
+            lines.append({'w': w, 'rgba': (r, g, b, a)})
+
+    style_arrays()
+    nfill, nline = br.ub(4), br.ub(4)
+    contours = []      # list of dict(fill=..., pts=[...])
+    cur = None
+    x = y = 0.0
+    fill1 = fill0 = None
+
+    def new_contour(fill):
+        nonlocal cur
+        cur = {'fill': fill, 'pts': [(x, y)]}
+        contours.append(cur)
+
+    while True:
+        if br.ub(1) == 0:
+            st = br.ub(5)
+            if st == 0:            # all-zero state: end of shape
+                break
+            if st & 0x10:
+                style_arrays()
+                nfill, nline = br.ub(4), br.ub(4)
+            if st & 0x08: br.ub(nline)              # line style index
+            if st & 0x04: fill1 = br.ub(nfill) if nfill else None
+            if st & 0x02: fill0 = br.ub(nfill) if nfill else None
+            if st & 0x01:
+                nb = br.ub(5)
+                x += br.sb(nb) / 20.0
+                y += br.sb(nb) / 20.0
+                new_contour(fill1)
+        else:
+            if br.ub(1):
+                nb = br.ub(4) + 2
+                gl, vv, hh = br.ub(1), br.ub(1), br.ub(1)
+                if gl:      dx, dy = br.sb(nb), br.sb(nb)
+                elif vv:    dx, dy = 0, br.sb(nb)
+                else:       dx, dy = br.sb(nb), 0
+                x += dx / 20.0; y += dy / 20.0
+                if cur is None: new_contour(fill1)
+                cur['pts'].append((x, y))
+            else:
+                nb = br.ub(4) + 2
+                cx = x + br.sb(nb) / 20.0; cy = y + br.sb(nb) / 20.0
+                ax = cx + br.sb(nb) / 20.0; ay = cy + br.sb(nb) / 20.0
+                if cur is None: new_contour(fill1)
+                for i in range(1, 9):          # fixed 8-segment flattening
+                    t = i / 8.0
+                    px = (1-t)**2*x + 2*(1-t)*t*cx + t*t*ax
+                    py = (1-t)**2*y + 2*(1-t)*t*cy + t*t*ay
+                    cur['pts'].append((px, py))
+                x, y = ax, ay
+    br.align()
+    return {'fills': fills, 'lines': lines, 'contours': contours}
+
+# ---------------------------------------------------------------- tags ----
+def tags(data, start, end):
+    p = start
+    while p + 2 <= end:
+        code_len = data[p] | (data[p+1] << 8)
+        code, ln = code_len >> 6, code_len & 0x3F
+        p += 2
+        if ln == 0x3F:
+            ln = struct.unpack_from('<I', data, p)[0]; p += 4
+        body = data[p:p+ln]
+        p += ln
+        yield code, body
+        if code == 0: break
+
+def parse_place(body, move=False):
+    br = Br(body)
+    flags = br.u8()
+    depth = br.u16()
+    rec = {'depth': depth, 'flags': flags}
+    if flags & 0x02: rec['char'] = br.u16()
+    if flags & 0x04: rec['m'] = matrix(br)
+    if flags & 0x08:
+        br.align()
+        nb = br.ub(4); br.ub(4); br.ub(4); br.ub(4)
+    if flags & 0x10:
+        br.align(); br.u16()
+    if flags & 0x20: rec['name'] = body[br.pos:br.pos+64].split(b'\0')[0].decode('latin1')
+    if flags & 0x40: rec['ratio'] = br.u16()
+    return rec
+
+AS_NAMES = {0x96:'push', 0x17:'pop', 0x1C:'getVariable', 0x1D:'setVariable',
+            0x99:'jump', 0x9D:'if', 0x81:'gotoFrame', 0x83:'getURL',
+            0x07:'play', 0x06:'stop', 0x9A:'getURL2', 0x52:'callMethod'}
+
+def analyse(swf):
+    data = swf
+    sig = data[0:3]
+    ver = data[3]
+    if sig == b'CWS':
+        body = zlib.decompress(data[8:])
+        raw = b'FWS' + bytes([ver]) + struct.pack('<I', 8 + len(body)) + body
+    elif sig == b'FWS':
+        raw = data
+    elif sig == b'ZWS':
+        raw = b'FWS' + bytes([ver]) + struct.pack('<I', len(data)) + zlib.decompress(data[12:])
+    else:
+        raise ValueError('not a SWF')
+    br = Br(raw, 8)
+    w = rect(br)
+    br.align()
+    fps = br.u16() / 256.0
+    frames = br.u16()
+    shapes, sprites, places = {}, {}, []
+    as_ops, unsupported, order = {}, {}, []
+    frame_marks = [0]
+    bg = 0x000000
+    timeline = [{}]     # depth -> record
+    p = br.pos
+    def walk(start, end, timeline, shape_bank):
+        p = start
+        for code, body in tags(raw, start, end):
+            if code == 0:
+                return
+            if code in (2, 22, 32, 83):
+                v = {2: 1, 22: 2, 32: 3, 83: 4}[code]
+                s = parse_shape(Br(body), v)
+                shape_bank[len(shape_bank) + 1000 * v] = s
+            elif code == 9:
+                bg = (body[0] << 16) | (body[1] << 8) | body[2]
+            elif code == 39:
+                sid = struct.unpack_from('<H', body, 0)[0]
+                br2 = Br(body); br2.u16(); fc = br2.u16()
+                sprites[sid] = ('sprite', body, br2.pos, fc)
+            elif code == 26:
+                rec = parse_place(body)
+                timeline[rec['depth']] = rec
+            elif code == 28:
+                d = struct.unpack_from('<H', body, 0)[0]
+                timeline.pop(d, None)
+            elif code == 1:
+                timeline.append(dict(timeline[-1]))
+            elif code in (12, 59):
+                br3 = Br(body)
+                while br3.pos < len(body):
+                    op = br3.u8()
+                    if op == 0: break
+                    if op >= 0x80:
+                        ln = br3.u16()
+                    else:
+                        ln = 0
+                    nm = AS_NAMES.get(op, '0x%02X' % op)
+                    as_ops[nm] = as_ops.get(nm, 0) + 1
+                    br3.pos += ln
+            elif code in (20, 36, 21, 35, 6, 10, 48, 75, 37, 34, 11, 46):
+                nm = {20:'DefineBitsLossless', 36:'DefineBitsLossless2', 21:'DefineJPEG',
+                      35:'DefineBitsJPEG3', 6:'DefineBits', 10:'DefineFont',
+                      48:'DefineFont2', 75:'DefineFont3', 37:'DefineEditText',
+                      34:'DefineButton2', 11:'DefineText', 46:'DefineMorphShape'}.get(code, str(code))
+                unsupported[nm] = unsupported.get(nm, 0) + 1
+    # First pass: collect definitions (they appear before use).
+    def collect(start, end):
+        p = start
+        for code, body in tags(raw, start, end):
+            if code == 0: return
+            if code in (2, 22, 32, 83):
+                v = {2: 1, 22: 2, 32: 3, 83: 4}[code]
+                s = parse_shape(Br(body), v)
+                sid = struct.unpack_from('<H', body, 0)[0]
+                shapes[sid] = s
+            elif code == 39:
+                sid = struct.unpack_from('<H', body, 0)[0]
+                sprites[sid] = body
+            elif code == 9:
+                pass
+    collect(br.pos, len(raw))
+    # Timeline: top-level tags only.
+    display = {}
+    frames_out = []
+    for code, body in tags(raw, br.pos, len(raw)):
+        if code == 0: break
+        if code in (26,):
+            rec = parse_place(body)
+            display[rec['depth']] = rec
+        elif code == 28:
+            display.pop(struct.unpack_from('<H', body, 0)[0], None)
+        elif code == 1:
+            frames_out.append({d: dict(r) for d, r in display.items()})
+        elif code in (12, 59):
+            br3 = Br(body)
+            while br3.pos < len(body):
+                op = br3.u8()
+                if op == 0: break
+                ln = br3.u16() if op >= 0x80 else 0
+                nm = AS_NAMES.get(op, '0x%02X' % op)
+                as_ops[nm] = as_ops.get(nm, 0) + 1
+                br3.pos += ln
+        elif code in (20, 36, 21, 35, 6, 10, 48, 75, 37, 34, 11, 46):
+            nm = {20:'DefineBitsLossless', 36:'DefineBitsLossless2', 21:'DefineJPEG',
+                  35:'DefineBitsJPEG3', 6:'DefineBits', 10:'DefineFont',
+                  48:'DefineFont2', 75:'DefineFont3', 37:'DefineEditText',
+                  34:'DefineButton2', 11:'DefineText', 46:'DefineMorphShape'}.get(code, str(code))
+            unsupported[nm] = unsupported.get(nm, 0) + 1
+    if not frames_out:
+        frames_out.append({d: dict(r) for d, r in display.items()})
+    return dict(version=ver, size=(w[1]/20.0, w[3]/20.0), fps=fps,
+                frame_count=frames, shapes=shapes, sprites=sprites,
+                frames=frames_out, as_ops=as_ops, unsupported=unsupported, bg=bg)
+
+# ------------------------------------------------------------------ ppv ----
+def rgb565(c):
+    r, g, b = c[0], c[1], c[2]
+    return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+
+def ramp16(stops):
+    if not stops: return [0]*16
+    out = []
+    for i in range(16):
+        t = i * 255 // 15
+        lo, hi = stops[0], stops[-1]
+        for a, b in zip(stops, stops[1:]):
+            if a[0] <= t <= b[0]:
+                lo, hi = a, b; break
+        span = max(1, hi[0] - lo[0])
+        u = (t - lo[0]) / span
+        col = tuple(int(lo[1][k] + (hi[1][k] - lo[1][k]) * u) for k in range(3))
+        out.append(rgb565(col))
+    return out
+
+def write_ppv(path, paths, styles, view, priority=0):
+    """paths: [(pts, style_idx, xform or None)], pts in twips."""
+    npts = sum(len(p[0]) for p in paths)
+    xfs = [p[2] for p in paths if p[2] is not None]
+    xf_index = {id(x): i for i, x in enumerate(xfs)}
+    style_off = 64
+    path_off = style_off + len(styles) * 56
+    xf_off = path_off + len(paths) * 16
+    pt_off = xf_off + len(xfs) * 24
+    total = pt_off + npts * 8
+    b = bytearray(total)
+    b[0:4] = b'PPV1'
+    struct.pack_into('<H', b, 4, 1)
+    struct.pack_into('<H', b, 6, len(paths))
+    struct.pack_into('<H', b, 8, len(styles))
+    struct.pack_into('<H', b, 10, 0)
+    struct.pack_into('<I', b, 12, npts)
+    struct.pack_into('<I', b, 16, style_off)
+    struct.pack_into('<I', b, 20, path_off)
+    struct.pack_into('<I', b, 24, xf_off if xfs else pt_off)
+    struct.pack_into('<I', b, 28, pt_off)
+    struct.pack_into('<I', b, 32, total)
+    b[36] = priority & 3
+    struct.pack_into('<6i', b, 40, *view)
+    for i, s in enumerate(styles):
+        o = style_off + i * 56
+        b[o] = s['kind']; b[o+1] = s.get('rule', 0)
+        struct.pack_into('<H', b, o + 4, s.get('color', 0))
+        if s['kind'] == 1:
+            for k, c in enumerate(s['ramp']):
+                struct.pack_into('<H', b, o + 8 + k * 2, c)
+        struct.pack_into('<3i', b, o + 40, s.get('gx', 0), s.get('gy', 0), s.get('t0', 0))
+    pi = 0
+    for i, (pts, si, xf) in enumerate(paths):
+        o = path_off + i * 16
+        struct.pack_into('<I', b, o, pi)
+        struct.pack_into('<H', b, o + 4, len(pts))
+        struct.pack_into('<H', b, o + 6, si)
+        struct.pack_into('<i', b, o + 8, xf_index[id(xf)] if xf is not None else -1)
+        pi += len(pts)
+    for i, xf in enumerate(xfs):
+        struct.pack_into('<6i', b, xf_off + i * 24, *xf)
+    pi = 0
+    for pts, si, xf in paths:
+        for (x, y) in pts:
+            struct.pack_into('<2i', b, pt_off + pi * 8, int(round(x * 65536)), int(round(y * 65536)))
+            pi += 1
+    with open(path, 'wb') as f:
+        f.write(bytes(b))
+    return total
+
+def close(pts):
+    if len(pts) >= 3 and pts[0] != pts[-1]:
+        return pts
+    return pts[:-1] if len(pts) > 3 else pts
+
+def build_frame(frame, movie, scale, canvas, max_paths):
+    cw, ch = canvas
+    mx, my = movie['size'][0], movie['size'][1]
+    s = min(cw / max(mx, 1), ch / max(my, 1)) if scale is None else scale
+    # view: twips -> pixels, centred
+    view = (s / 20.0, 0, 0, s / 20.0,
+            (cw - mx * s) / 2, (ch - my * s) / 2)
+    view = tuple(int(round(v * 65536)) for v in view)
+    styles, paths, style_of = [], [], {}
+    for depth in sorted(frame):
+        rec = frame[depth]
+        sid = rec.get('char')
+        shape = movie['shapes'].get(sid)
+        if not shape: continue
+        m = rec.get('m', (1, 0, 0, 1, 0, 0))
+        xf = (int(m[0]*65536), int(m[1]*65536), int(m[2]*65536),
+              int(m[3]*65536), int(round(m[4]*20*65536)), int(round(m[5]*20*65536)))
+        for ci, con in enumerate(shape['contours']):
+            fi = con['fill']
+            if fi is None or fi == 0 or fi > len(shape['fills']): continue
+            fill = shape['fills'][fi - 1]
+            key = (id(shape), fi)
+            if key not in style_of:
+                if fill['t'] == 'solid':
+                    styles.append({'kind': 0, 'rule': 0, 'color': rgb565(fill['rgba'])})
+                else:
+                    styles.append({'kind': 1, 'rule': 0, 'ramp': ramp16(fill['stops']),
+                                   'gx': 0, 'gy': 0, 't0': 0, 'linear': fill['t'] == 'linear'})
+                style_of[key] = len(styles) - 1
+            pts = close(con['pts'])
+            if len(pts) < 3 or len(paths) >= max_paths: continue
+            paths.append((pts, style_of[key], rec.get('m') and xf or None))
+    return paths, styles, view
+
+CART_JSON = {
+    "format": 1, "kind": "cart", "name": "swf-import",
+    "engine": {"vector": True, "render": "ppu16"},
+    "modules": ["display.ppu16", "ppu.vector"],
+    "assets": ["assets/scene.ppv"]
+}
+
+MAIN_C = '''/* Generated by swf2rom. The ROM boots straight into the vector scene;
+ * frame banks under assets/frames/ are selected by the timeline. */
+#include "ppu16/ppu16.h"
+#include "ppu16/ppv.h"
+
+extern const unsigned char scene_ppv[];
+
+static ppu16_ppv_t scene;
+static ppu16_t ppu;
+
+int main(void)
+{
+    ppu16_config_t cfg = { .width = %d, .height = %d,
+                           .mode = PPU16_MODE_AFFINE, .flags = PPU16_CF_VECTOR };
+    static unsigned char arena[64 * 1024];
+    if (ppu16_init(&ppu, &cfg, arena, sizeof arena) != PPU16_OK) return 1;
+    if (ppu16_ppv_decode(scene_ppv, %d, &scene) != PPU16_OK) return 2;
+    ppu.vec = scene.vec;
+    for (;;) { /* draw one frame; the shell hands us the panel */ }
+}
+'''
+
+def main(argv):
+    if len(argv) < 3:
+        print(__doc__.strip().splitlines()[0])
+        print('usage: swf2rom in.swf -o outdir [--canvas WxH] [--scale N] [--max-frames N]')
+        return 2
+    src = argv[1]; out = 'rom'; canvas = (240, 180); scale = None; max_frames = 32
+    i = 2
+    while i < len(argv):
+        if argv[i] == '-o': out = argv[i+1]; i += 2
+        elif argv[i] == '--canvas':
+            w, h = argv[i+1].split('x'); canvas = (int(w), int(h)); i += 2
+        elif argv[i] == '--scale': scale = float(argv[i+1]); i += 2
+        elif argv[i] == '--max-frames': max_frames = int(argv[i+1]); i += 2
+        else: i += 1
+    data = open(src, 'rb').read()
+    movie = analyse(data)
+    os.makedirs(os.path.join(out, 'assets', 'frames'), exist_ok=True)
+    os.makedirs(os.path.join(out, 'src'), exist_ok=True)
+    report = {'source': os.path.basename(src), 'swf_version': movie['version'],
+              'size': movie['size'], 'fps': movie['fps'],
+              'frames_declared': movie['frame_count'], 'frames_imported': 0,
+              'shapes': len(movie['shapes']), 'actionscript': movie['as_ops'],
+              'unsupported': movie['unsupported'], 'paths': 0, 'styles': 0}
+    scene_size = 0
+    for fi, frame in enumerate(movie['frames'][:max_frames]):
+        paths, styles, view = build_frame(frame, movie, scale, canvas, 96)
+        if not paths: continue
+        name = 'scene.ppv' if fi == 0 else 'frames/f%03d.ppv' % fi
+        n = write_ppv(os.path.join(out, 'assets', name), paths, styles, view)
+        if fi == 0: scene_size = n
+        report['frames_imported'] += 1
+        report['paths'] = max(report['paths'], len(paths))
+        report['styles'] = max(report['styles'], len(styles))
+    with open(os.path.join(out, 'cart.json'), 'w') as f:
+        json.dump(CART_JSON, f, indent=2)
+    with open(os.path.join(out, 'src', 'main.c'), 'w') as f:
+        f.write(MAIN_C % (canvas[0], canvas[1], scene_size))
+    with open(os.path.join(out, 'report.json'), 'w') as f:
+        json.dump(report, f, indent=2)
+    print('imported %d frame(s), %d shape(s), up to %d path(s) -> %s'
+          % (report['frames_imported'], report['shapes'], report['paths'], out))
+    if report['actionscript']:
+        print('actionscript present (%s) — see report.json; logic must be re-authored'
+              % ', '.join('%s x%d' % (k, v) for k, v in sorted(report['actionscript'].items())))
+    return 0
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

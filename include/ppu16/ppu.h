@@ -18,6 +18,7 @@
 #include "bg.h"
 #include "affine.h"
 #include "sprite.h"
+#include "vec.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,6 +77,9 @@ typedef struct {
 /* path in ppu16_render_frame (4x fewer affine samples).                */
 #define PPU16_CF_QFA_SCRATCH 0x01
 
+/* Ask for the vector-layer scratch (edge table, buckets, coverage row). */
+#define PPU16_CF_VECTOR      0x02
+
 /* ------------------------------------------------------------------ */
 /* The PPU. Public members are the "register file" — set them directly  */
 /* (functional style: no accessors for plain data), then render.        */
@@ -111,6 +115,15 @@ typedef struct ppu16_s {
     uint8_t   span_opaque[PPU16_MAX_W];
     uint8_t   win_mask[PPU16_MAX_W];           /* per-line window masks    */
     int16_t   span_x0, span_x1;                /* active span extent       */
+
+    /* Vector layer (see vec.h) and its per-frame scratch.               */
+    ppu16_vec_t       vec;
+    ppu16_vec_edge_t *vedge;                   /* arena: edge table        */
+    int16_t          *vbucket;                 /* arena: sub-scanline heads*/
+    uint8_t          *vcov;                    /* arena: coverage row      */
+    uint16_t          vedge_cap, vedge_n;
+    int16_t           vactive[PPU16_MAX_VEC_ACTIVE];
+    uint16_t          vactive_n;
 } ppu16_t;
 
 /* Span renderers — shared scratch buffers, called by the compositor.    */
