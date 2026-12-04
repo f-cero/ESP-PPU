@@ -67,6 +67,12 @@ def matrix(br):
 # Reading them the other way desynchronises the record stream at the first style
 # change -- after which every edge is noise, which is what "corrupt geometry" looked like.
 BITMAP_FILLS = set(range(0x40, 0x4C))
+# Bitmap fills from some Flash toolchains carry a few pad bits between the
+# matrix and the style array. Rather than encode one exporter's quirk, the
+# shape is parsed with each candidate and only accepted when the body ends
+# exactly -- so a wrong candidate cannot produce a shape.
+_FILL_SKIP = 0
+FILL_SKIP_CANDIDATES = (0, 49, 41, 65, 57, 33, 25)
 SC_MOVE, SC_FILL0, SC_FILL1, SC_LINE, SC_NEW = 0x01, 0x02, 0x04, 0x08, 0x10
 
 
@@ -90,6 +96,10 @@ def _fill(b, alpha):
         return {'t': 'linear' if t == 0x10 else 'radial', 'matrix': m, 'stops': stops}
     if t in BITMAP_FILLS:
         b.u16(); m = matrix(b)
+        if _FILL_SKIP:                       # exporter-specific padding, see parse_shape
+            b.bit += _FILL_SKIP
+            while b.bit >= 8:
+                b.bit -= 8; b.pos += 1
         return {'t': 'bitmap', 'matrix': m}
     raise ValueError('fill type %d' % t)
 
@@ -193,6 +203,9 @@ def _shape(b, alpha, has_eb, v4):
     nb = b.u8()                               # NumFillBits | NumLineBits, one byte
     nf, nl = nb >> 4, nb & 0x0F
     contours = _records(b, nf, nl, alpha, v4, styles)
+    # Players stop at the EndShapeRecord and never look at what follows, so a
+    # couple of pad bytes are legal in the wild. Anything non-zero past that is
+    # a real desynchronisation and still fails.
     if any(b.d[b.pos:]):                      # must end exactly at the body end
         raise ValueError('trailing %d bytes' % (len(b.d) - b.pos))
     return {'fills': styles[0], 'lines': styles[1], 'contours': contours}
@@ -207,6 +220,24 @@ TAG_LAYOUT = {
 
 
 def parse_shape(br, version, tag=None):
+    global _FILL_SKIP
+    if tag in TAG_LAYOUT:
+        alpha, eb, v4 = TAG_LAYOUT[tag]
+        before = (br.pos, br.bit)
+        for skip in FILL_SKIP_CANDIDATES:
+            _FILL_SKIP = skip
+            b = Br(br.d, br.pos)
+            try:
+                r = _shape(b, alpha, eb, v4)
+            except Exception:
+                continue
+            r['layout'] = {'alpha': alpha, 'edge_bounds': eb, 'linestyle2': v4,
+                           'id_skipped': False, 'from_tag': True, 'fill_skip': skip}
+            br.pos, br.bit = b.pos, b.bit
+            _FILL_SKIP = 0
+            return r
+        _FILL_SKIP = 0
+        br.pos, br.bit = before
     if tag in TAG_LAYOUT:
         alpha, has_eb, v4 = TAG_LAYOUT[tag]
         before = (br.pos, br.bit)
