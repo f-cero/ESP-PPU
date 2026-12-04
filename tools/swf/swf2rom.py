@@ -53,8 +53,8 @@ def matrix(br):
         n = br.ub(5); sx = br.sb(n) / 65536.0; sy = br.sb(n) / 65536.0
     if br.ub(1):
         n = br.ub(5); r0 = br.sb(n) / 65536.0; r1 = br.sb(n) / 65536.0
-    n = br.ub(5); tx = br.sb(n) / 20.0
-    n = br.ub(5); ty = br.sb(n) / 20.0
+    n = br.ub(5)                    # NTranslateBits is shared by both terms
+    tx = br.sb(n) / 20.0; ty = br.sb(n) / 20.0
     return (sx, r0, r1, sy, tx, ty)
 
 # --------------------------------------------------------------- shape ----
@@ -72,7 +72,7 @@ BITMAP_FILLS = set(range(0x40, 0x4C))
 # shape is parsed with each candidate and only accepted when the body ends
 # exactly -- so a wrong candidate cannot produce a shape.
 _FILL_SKIP = 0
-FILL_SKIP_CANDIDATES = (0, 49, 41, 65, 57, 33, 25)
+FILL_SKIP_CANDIDATES = (0,)
 SC_MOVE, SC_FILL0, SC_FILL1, SC_LINE, SC_NEW = 0x01, 0x02, 0x04, 0x08, 0x10
 
 
@@ -95,12 +95,8 @@ def _fill(b, alpha):
             b.align(); b.u32()
         return {'t': 'linear' if t == 0x10 else 'radial', 'matrix': m, 'stops': stops}
     if t in BITMAP_FILLS:
-        b.u16(); m = matrix(b)
-        if _FILL_SKIP:                       # exporter-specific padding, see parse_shape
-            b.bit += _FILL_SKIP
-            while b.bit >= 8:
-                b.bit -= 8; b.pos += 1
-        return {'t': 'bitmap', 'matrix': m}
+        bid = b.u16(); m = matrix(b)     # id stays: the art lives in a DefineBits tag
+        return {'t': 'bitmap', 'matrix': m, 'id': bid}
     raise ValueError('fill type %d' % t)
 
 
