@@ -42,3 +42,15 @@ and this commit:
 Byte alignment is *not* implied after every MATRIX as the draft claimed: forcing
 it changed nothing corpus-wide (893/1428 both ways). Matrices inside fill styles
 sit in one continuous bit stream.
+
+### Known gap: repeating bitmap fills
+
+Ruffle's fill reader encodes the four bitmap fill types as two independent bits:
+
+    is_smoothed: version >= 8 && (type & 0b10) == 0
+    is_repeating: (type & 0b01) == 0
+
+so 0x40/0x42 repeat and 0x41/0x43 clamp, and 0x42/0x43 disable smoothing. `preview.py`
+and the future sampler currently ignore both bits and always clamp+smoothed. A tiled
+background will therefore show one tile stretched over the whole shape instead of the
+pattern. Not a parse bug -- the geometry is right -- but it is a rendering gap.
