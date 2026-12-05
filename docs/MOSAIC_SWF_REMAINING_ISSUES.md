@@ -112,6 +112,30 @@ tag 70 is *not* implemented and should be treated as unsupported until a file ne
 
 ---
 
+
+### §1 status after first implementation attempt (measured)
+
+The flatten is in and sprite inlining runs. Progress on the render:
+
+| metric | before | after |
+|---|---|---|
+| edges built | 0 | **512** |
+| colours in frame | 1 | 5 |
+| canvas coverage | 0% | **0.3%** |
+| what is visible | nothing | a cropped face fragment, upper-left |
+
+So placement now resolves *something*, but framing is still wrong and this is not
+yet a picture. Two concrete leads, both measured:
+
+1. **Content bbox is 611x743 on a 600x450 stage** (`-4,0 .. 607,743`). Roughly
+   stage-sized in x, 65% too tall in y. Suspect either a residual twips/20 error on
+   one axis or sprite matrices composing with the wrong b/d/c order somewhere.
+2. **The 96-path cap truncates.** `flatten()` returns more instances than the cap,
+   and truncation follows depth order, so the visible sliver is not representative.
+
+Next step is not more docs: dump the per-instance bbox list, sort by area, and
+compare the top 10 against Ruffle's frame-1 render.
+
 ## 2. Texture fills cannot be expressed in `.ppv` (design ready, not implemented)
 
 The game's art is mostly bitmap fills: frame 1 has **286 bitmap fills of 753

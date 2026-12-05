@@ -459,7 +459,19 @@ def analyse(swf):
                 sprites[sid] = body
             elif code == 9:
                 pass
+    def collect_nested(body, depth=0):
+        # A DefineSprite body may itself define sprites; collect them too.
+        if depth > 4: return
+        for code, tb in tags(body, 4, len(body)):
+            if code == 0: break
+            if code == 39:
+                sid = struct.unpack_from('<H', tb, 0)[0]
+                if sid not in sprites:
+                    sprites[sid] = tb
+                    collect_nested(tb, depth + 1)
     collect(br.pos, len(raw))
+    for _body in [b for b in sprites.values() if isinstance(b, (bytes, bytearray))]:
+        collect_nested(_body)
     # Timeline: top-level tags only.
     display = {}
     frames_out = []
@@ -572,28 +584,135 @@ def close(pts):
 
 BUFS = {}
 
-def build_frame(frame, movie, scale, canvas, max_paths):
+
+# ------------------------------------------------------------ display list --
+IDENT = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+def compose(p, c):
+    """SWF convention: x' = a*x + c*y + e ; y' = b*x + d*y + f.
+    Result places c inside p."""
+    a1, b1, c1, d1, e1, f1 = p
+    a2, b2, c2, d2, e2, f2 = c
+    return (a1 * a2 + c1 * b2, b1 * a2 + d1 * b2,
+            a1 * c2 + c1 * d2, b1 * c2 + d1 * d2,
+            a1 * e2 + c1 * f2 + e1, b1 * e2 + d1 * f2 + f1)
+
+def place_apply(tl, rec):
+    """PlaceObject2 with no character id is a MODIFY: merge onto the resident
+    record and keep its character. Returns False if the depth was never placed."""
+    if 'char' not in rec:
+        base = tl.get(rec['depth'])
+        if base is None:
+            return False
+        merged = dict(base)
+        merged.update({k: v for k, v in rec.items() if k != 'flags'})
+        rec = merged
+    tl[rec['depth']] = rec
+    return True
+
+def sprite_ops(body, start=4):
+    """DefineSprite body -> one op list per frame."""
+    frames = [[]]
+    for code, tb in tags(body, start, len(body)):
+        if code == 0: break
+        if code == 1:
+            frames.append([])
+        elif code == 26:
+            try: frames[-1].append(('p', parse_place(tb)))
+            except Exception: pass
+        elif code == 4:
+            try: frames[-1].append(('p', parse_place1(tb)))
+            except Exception: pass
+        elif code == 28:
+            frames[-1].append(('r', struct.unpack_from('<H', tb, 0)[0]))
+        elif code == 5:
+            # Flash removes by depth; the character field is nominal.
+            if len(tb) >= 4:
+                frames[-1].append(('r', struct.unpack_from('<H', tb, 2)[0]))
+    return frames
+
+def sprite_timeline(frames, f):
+    """Replay a sprite's own timeline up to movie frame f (sprites loop)."""
+    tl = {}
+    if not frames:
+        return tl
+    n = len(frames)
+    upto = f if f < n else (f % n)
+    if upto >= n:
+        upto = n - 1
+    for i in range(upto + 1):
+        for kind, val in frames[i]:
+            if kind == 'p':
+                place_apply(tl, val)
+            else:
+                tl.pop(val, None)
+    return tl
+
+def flatten(tl, shapes, sprites, cache, f, depth_left=8, seam=frozenset(),
+            parent=IDENT):
+    """Resolve a display list into placed instances: [(shape, world_matrix)].
+    Sprites are inlined recursively; `seam` breaks self-referential graphs."""
+    out = []
+    for d in sorted(tl):
+        rec = tl[d]
+        ch = rec.get('char')
+        if ch is None:
+            continue
+        wm = compose(parent, rec.get('m', IDENT))
+        if ch in shapes:
+            out.append((shapes[ch], wm))
+        elif ch in sprites and depth_left > 0 and ch not in seam:
+            ops = cache.get(ch)
+            if ops is None:
+                ops = sprite_ops(sprites[ch])
+                cache[ch] = ops
+            out.extend(flatten(sprite_timeline(ops, f), shapes, sprites, cache, f,
+                               depth_left - 1, seam | {ch}, wm))
+    return out
+
+def build_frame(frame, movie, scale, canvas, max_paths, instances=None):
     cw, ch = canvas
     mx, my = movie['size'][0], movie['size'][1]
     s = min(cw / max(mx, 1), ch / max(my, 1)) if scale is None else scale
-    # view: twips -> pixels, centred
-    # Shape points are kept in pixels (twips / 20 during parsing), so the
-    # view matrix is a plain pixel-space fit; the per-path matrix carries the
-    # placement translation in pixels too.
+    # Points stay in twips through parsing; the view scales pixels, so the
+    # per-path matrix is a pixel-space placement and points are divided by 20.
     view = (s, 0, 0, s, (cw - mx * s) / 2, (ch - my * s) / 2)
     view = tuple(int(round(v * 65536)) for v in view)
     styles, paths, style_of = [], [], {}
-    for depth in sorted(frame):
-        rec = frame[depth]
-        sid = rec.get('char')
-        shape = movie['shapes'].get(sid)
-        if not shape: continue
-        m = rec.get('m', (1, 0, 0, 1, 0, 0))
-        xf = (int(m[0]*65536), int(m[1]*65536), int(m[2]*65536),
-              int(m[3]*65536), int(round(m[4]*65536)), int(round(m[5]*65536)))
+    if instances is None:
+        instances = flatten(frame, movie['shapes'], movie['sprites'], {}, 0)
+    # Content bounds in stage pixels. Placement maths is a separate question
+    # from framing, so measure the former before deciding the latter.
+    bx0 = by0 = 1e18
+    bx1 = by1 = -1e18
+    for shape, m in instances:
+        a, b_, c, d, e, f = m
+        for con in shape['contours']:
+            for (px, py) in con['pts']:
+                x = px / 20.0; y = py / 20.0
+                wx = a * x + c * y + e
+                wy = b_ * x + d * y + f
+                if wx < bx0: bx0 = wx
+                if wx > bx1: bx1 = wx
+                if wy < by0: by0 = wy
+                if wy > by1: by1 = wy
+    if instances and bx1 > bx0 and by1 > by0:
+        bw, bh = bx1 - bx0, by1 - by0
+        s = min(cw / max(bw, 1e-6), ch / max(bh, 1e-6)) if scale is None else scale
+        view = (s, 0, 0, s, (cw - bw * s) / 2 - bx0 * s, (ch - bh * s) / 2 - by0 * s)
+        view = tuple(int(round(v * 65536)) for v in view)
+        sys.stderr.write('  content bbox %.0f,%.0f .. %.0f,%.0f  (%dx%d)  scale %.4f\n'
+                         % (bx0, by0, bx1, by1, bw, bh, s))
+    for shape, m in instances:
+        # SWF (a,b,c,d,e,f) means x' = a*x + c*y + e ; ppu16_mat6 evaluates
+        # x' = a*x + b*y, so b and c swap on the way in.
+        xf = (int(round(m[0] * 65536)), int(round(m[2] * 65536)),
+              int(round(m[1] * 65536)), int(round(m[3] * 65536)),
+              int(round(m[4] * 65536)), int(round(m[5] * 65536)))
         for ci, con in enumerate(shape['contours']):
             fi = con['fill']
-            if fi is None or fi == 0 or fi > len(shape['fills']): continue
+            if fi is None or fi == 0 or fi > len(shape['fills']):
+                continue
             fill = shape['fills'][fi - 1]
             key = (id(shape), fi)
             if key not in style_of:
@@ -604,14 +723,15 @@ def build_frame(frame, movie, scale, canvas, max_paths):
                     styles.append({'kind': 1, 'rule': 0, 'ramp': ramp16(fill['stops']),
                                    'gx': 0, 'gy': 0, 't0': 0, 'linear': t == 'linear'})
                 else:
-                    BUFS['fill_' + str(t)] = BUFS.get('fill_' + str(t), 0) + 1
                     style_of[key] = -1
                     continue
                 style_of[key] = len(styles) - 1
-            if style_of.get(key, -1) < 0: continue
-            pts = close(con['pts'])
-            if len(pts) < 3 or len(paths) >= max_paths: continue
-            paths.append((pts, style_of[key], rec.get('m') and xf or None))
+            if style_of.get(key, -1) < 0:
+                continue
+            pts = close([(p[0] / 20.0, p[1] / 20.0) for p in con['pts']])
+            if len(pts) < 3 or len(paths) >= max_paths:
+                continue
+            paths.append((pts, style_of[key], xf))
     return paths, styles, view
 
 CART_JSON = {
@@ -667,8 +787,10 @@ def main(argv):
               'shapes': len(movie['shapes']), 'actionscript': movie['as_ops'],
               'unsupported': movie['unsupported'], 'paths': 0, 'styles': 0}
     scene_size = 0
+    cache = {}
     for fi, frame in enumerate(movie['frames'][:max_frames]):
-        paths, styles, view = build_frame(frame, movie, scale, canvas, 96)
+        inst = flatten(frame, movie['shapes'], movie['sprites'], cache, fi)
+        paths, styles, view = build_frame(frame, movie, scale, canvas, 96, inst)
         if not paths: continue
         name = 'scene.ppv' if fi == 0 else 'frames/f%03d.ppv' % fi
         n = write_ppv(os.path.join(out, 'assets', name), paths, styles, view)
