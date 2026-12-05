@@ -17,3 +17,28 @@ straight-edge bit order, matrix alignment, inline new styles. Decode went from
 0 to 21 of 574; the remaining failures cascade from fill-style misalignment
 (`fill type 1/110/85/128`), which points at a fill record still consuming the
 wrong number of bits.
+
+## Corrections from the audited spec (2026-12-04)
+
+The first spec draft I worked from was wrong in three places that all cost real
+decode rate; the audited revision corrected them and the fixes are in `83fc511`
+and this commit:
+
+* **MATRIX has one `NTranslateBits`.** I read a second count for TranslateY,
+  desynchronising five bits at every translated matrix -- which is most
+  fill-style matrices. The "exporter pad bits after bitmap fills" workaround I
+  built on top of that (a 41/49/65-bit skip table, tuned per shape) was papering
+  over the stray read. It is deleted; the corpus went 915 -> 1148 on the fix.
+* **`FILLSTYLE` type is `UI8`.** The draft said `UI16` and then contradicted
+  itself about morph fills. Reading 16 bits desynchronises the whole fill array.
+* **A MoveTo writes an ABSOLUTE pen position.** The `MoveDelta` names are a spec
+  wart. Parsing validity is unchanged either way (1149/1428 both), but geometry
+  is not: treating it as a delta renders one shape blank and another at the wrong
+  scale. Verified by A/B render.
+* **LINESTYLE2 is `Width` first, then the 16 flag bits**, and the miter limit is
+  one `FIXED8` (two bytes). I was consuming four. Same for a focal gradient's
+  `FocalPoint` -- two bytes after the stops, not four.
+
+Byte alignment is *not* implied after every MATRIX as the draft claimed: forcing
+it changed nothing corpus-wide (893/1428 both ways). Matrices inside fill styles
+sit in one continuous bit stream.

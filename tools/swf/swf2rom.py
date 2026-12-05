@@ -71,6 +71,7 @@ BITMAP_FILLS = set(range(0x40, 0x4C))
 # matrix and the style array. Rather than encode one exporter's quirk, the
 # shape is parsed with each candidate and only accepted when the body ends
 # exactly -- so a wrong candidate cannot produce a shape.
+MOVE_ABS = True     # a MoveTo writes an absolute pen position, not a delta
 _FILL_SKIP = 0
 FILL_SKIP_CANDIDATES = (0,)
 SC_MOVE, SC_FILL0, SC_FILL1, SC_LINE, SC_NEW = 0x01, 0x02, 0x04, 0x08, 0x10
@@ -91,8 +92,8 @@ def _fill(b, alpha):
         for _ in range(n):
             ratio = b.u8(); r, g, bl = b.u8(), b.u8(), b.u8()
             stops.append((ratio, (r, g, bl, b.u8() if alpha else 255)))
-        if t == 0x13:                   # focal point follows the stops, Fixed8
-            b.align(); b.u32()
+        if t == 0x13:                   # focal point follows the stops: one FIXED8
+            b.u16()
         return {'t': 'linear' if t == 0x10 else 'radial', 'matrix': m, 'stops': stops}
     if t in BITMAP_FILLS:
         bid = b.u16(); m = matrix(b)     # id stays: the art lives in a DefineBits tag
@@ -115,7 +116,7 @@ def _lines(b, alpha, v4):
         if v4:
             flags = b.u16()
             if ((flags >> 4) & 3) == 2:      # miter join carries a limit
-                b.align(); b.u32()           # Fixed8
+                b.u16()                      # FIXED8: two bytes, not four
             if (flags >> 3) & 1:
                 _fill(b, alpha)              # stroke painted with a fill style
             else:
@@ -155,7 +156,12 @@ def _records(b, nf, nl, alpha=False, v4=False, styles=None):
             if flags == 0:                    # end of shape
                 break
             if flags & SC_MOVE:
-                n = b.ub(5); x += b.sb(n); y += b.sb(n)
+                n = b.ub(5)
+                mx, my = b.sb(n), b.sb(n)
+                if MOVE_ABS:
+                    x, y = mx, my          # absolute, despite the MoveDelta name
+                else:
+                    x += mx; y += my
             if flags & SC_FILL0: f0 = b.ub(nf)
             if flags & SC_FILL1: f1 = b.ub(nf)
             if flags & SC_LINE:  b.ub(nl)
