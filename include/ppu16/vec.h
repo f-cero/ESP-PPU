@@ -36,9 +36,15 @@ extern "C" {
 
 struct ppu16_s;   /* ppu.h defines the full PPU; the layer only needs it */
 
+#ifndef PPU16_MAX_VEC_PATHS
 #define PPU16_MAX_VEC_PATHS  96
+#endif
+#ifndef PPU16_MAX_VEC_EDGES
 #define PPU16_MAX_VEC_EDGES  512
+#endif
+#ifndef PPU16_MAX_VEC_ACTIVE
 #define PPU16_MAX_VEC_ACTIVE 64
+#endif
 #define PPU16_VEC_RAMP       16   /* gradient palette entries, 0..15 */
 
 /* Fill kinds. Ramp fills read style->ramp[(t >> 16) & 15]; t advances by

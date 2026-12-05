@@ -790,7 +790,7 @@ def main(argv):
     cache = {}
     for fi, frame in enumerate(movie['frames'][:max_frames]):
         inst = flatten(frame, movie['shapes'], movie['sprites'], cache, fi)
-        paths, styles, view = build_frame(frame, movie, scale, canvas, 96, inst)
+        paths, styles, view = build_frame(frame, movie, scale, canvas, 1024, inst)
         if not paths: continue
         name = 'scene.ppv' if fi == 0 else 'frames/f%03d.ppv' % fi
         n = write_ppv(os.path.join(out, 'assets', name), paths, styles, view)

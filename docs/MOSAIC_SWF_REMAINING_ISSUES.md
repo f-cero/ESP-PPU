@@ -136,6 +136,31 @@ yet a picture. Two concrete leads, both measured:
 Next step is not more docs: dump the per-instance bbox list, sort by area, and
 compare the top 10 against Ruffle's frame-1 render.
 
+
+### §1 status: edge-cap saturation was the real blocker (measured)
+
+Raising `PPU16_MAX_VEC_EDGES` from 512 to 16384 changed the render completely:
+
+| metric | capped (512) | uncapped |
+|---|---|---|
+| paths emitted | 96 | **576** |
+| edges built | 512 (= cap exactly) | **4841** |
+| colours | 5 | **40** |
+| coverage | 0.3% | **2.1%** |
+| visible | sliver | **a shaded anime character, upper-left** |
+
+`add_edge()` returns early once `vedge_n >= vedge_cap`, so the first background
+polygons consumed the entire budget and every substantive path was dropped. With 96
+paths and exactly 512 edges, the cap was saturated, not merely near.
+
+Guards added to `vec.h` (`#ifndef`) so host builds can override; defaults unchanged.
+
+**Still open:** the character is cropped into the upper-left ~10-15%. Content bbox is
+611x743 on a 600x450 canvas, dominated by two background shapes (area ~283k each)
+that are themselves unfilled/invisible. Either the auto-fit view translation is not
+reaching the sampler, or the bbox is measured over instances that are not the ones
+drawn. Next: log the computed `view.e/f` against where the character lands.
+
 ## 2. Texture fills cannot be expressed in `.ppv` (design ready, not implemented)
 
 The game's art is mostly bitmap fills: frame 1 has **286 bitmap fills of 753
