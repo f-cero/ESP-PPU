@@ -91,6 +91,13 @@ static inline const uint16_t *palette_for(const ppu16_affine_t *L, int local)
     return L->palette;
 }
 
+uint16_t ppu16_affine_texel(const ppu16_affine_t *L, uint8_t lod,
+                            int32_t u, int32_t v)
+{
+    unsigned ti = sample_map(L, lod, u, v);
+    return L->palette[ti & 0xFFu];
+}
+
 /* Generic full-res sampler into an RGB565 buffer (also the QFA engine's */
 /* quarter-res sampler — identical math, denser table, see handoff §5.2).*/
 void ppu16_affine_sample_buf(uint16_t *dst, int dst_stride, int w, int h,

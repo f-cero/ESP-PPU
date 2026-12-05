@@ -152,7 +152,18 @@ static void fill_seg(ppu16_t *p, int y, int winner, int32_t xa, int32_t xb,
     {
         const ppu16_vec_style_t *st = &v->styles[winner];
 
-        if (st->kind == PPU16_VF_RAMP && st->ramp) {
+        if (st->kind == PPU16_VF_TEX && st->tex) {
+            /* Two multiplies per SPAN (not per pixel) to reach the span
+             * origin, then two adds a pixel. Same shape as the ramp walk,
+             * so the no-multiply-inner-loop rule still holds.            */
+            int64_t u = (int64_t)st->uv.a * px0 + (int64_t)st->uv.b * y + st->uv.e;
+            int64_t v = (int64_t)st->uv.c * px0 + (int64_t)st->uv.d * y + st->uv.f;
+            for (int x = px0; x <= px1; x++) {
+                p->span_color[x] = ppu16_affine_texel(st->tex, 0, (int32_t)u, (int32_t)v);
+                u += st->uv.a;
+                v += st->uv.c;
+            }
+        } else if (st->kind == PPU16_VF_RAMP && st->ramp) {
             int64_t t = (int64_t)st->t0 + (int64_t)st->gy * y +
                         (int64_t)st->gx * px0;
             for (int x = px0; x <= px1; x++) {

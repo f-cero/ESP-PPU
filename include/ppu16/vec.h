@@ -34,7 +34,8 @@
 extern "C" {
 #endif
 
-struct ppu16_s;   /* ppu.h defines the full PPU; the layer only needs it */
+struct ppu16_s;        /* ppu.h defines the full PPU; the layer only needs it */
+struct ppu16_affine_s; /* affine.h defines it; only a pointer is stored here */
 
 #ifndef PPU16_MAX_VEC_PATHS
 #define PPU16_MAX_VEC_PATHS  96
@@ -49,7 +50,7 @@ struct ppu16_s;   /* ppu.h defines the full PPU; the layer only needs it */
 
 /* Fill kinds. Ramp fills read style->ramp[(t >> 16) & 15]; t advances by
  * gx per pixel and by gy per scanline — two adds, no multiply.           */
-enum { PPU16_VF_SOLID = 0, PPU16_VF_RAMP = 1 };
+enum { PPU16_VF_SOLID = 0, PPU16_VF_RAMP = 1, PPU16_VF_TEX = 2 };
 
 /* Style flags. */
 #define PPU16_VSF_NONE     0x00
@@ -67,6 +68,8 @@ typedef struct {
     int32_t  gx;            /* t step per pixel,   16.16                   */
     int32_t  gy;            /* t step per scanline,16.16                   */
     int32_t  t0;            /* t at (x=0, y=0), 16.16; ramp index 0..15<<16*/
+    const struct ppu16_affine_s *tex;  /* kind == TEX: bound texture       */
+    ppu16_mat6_t uv;        /* kind == TEX: screen px -> texel, 16.16      */
 } ppu16_vec_style_t;
 
 typedef struct {

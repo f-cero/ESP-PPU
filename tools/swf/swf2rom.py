@@ -526,55 +526,64 @@ def ramp16(stops):
         out.append(rgb565(col))
     return out
 
-def write_ppv(path, paths, styles, view, priority=0):
-    """paths: [(pts, style_idx, xform or None)], pts in twips."""
+def write_ppv(path, paths, styles, view, priority=0, win_bits=0):
+    """paths: [(pts_px, style_idx, xform6)]; styles: dicts as build_frame makes."""
     npts = sum(len(p[0]) for p in paths)
-    xfs = [p[2] for p in paths if p[2] is not None]
-    xf_index = {id(x): i for i, x in enumerate(xfs)}
+    xfs = []
+    for p in paths:
+        if p[2] is not None and p[2] not in xfs:
+            xfs.append(p[2])
+    ns = len(styles)
     style_off = 64
-    path_off = style_off + len(styles) * 56
-    xf_off = path_off + len(paths) * 16
-    pt_off = xf_off + len(xfs) * 24
-    total = pt_off + npts * 8
-    b = bytearray(total)
-    b[0:4] = b'PPV1'
-    struct.pack_into('<H', b, 4, 1)
-    struct.pack_into('<H', b, 6, len(paths))
-    struct.pack_into('<H', b, 8, len(styles))
-    struct.pack_into('<H', b, 10, 0)
-    struct.pack_into('<I', b, 12, npts)
-    struct.pack_into('<I', b, 16, style_off)
-    struct.pack_into('<I', b, 20, path_off)
-    struct.pack_into('<I', b, 24, xf_off if xfs else pt_off)
-    struct.pack_into('<I', b, 28, pt_off)
-    struct.pack_into('<I', b, 32, total)
-    b[36] = priority & 3
-    struct.pack_into('<6i', b, 40, *view)
-    for i, s in enumerate(styles):
+    path_off = style_off + 56 * ns
+    xf_off = path_off + 16 * len(paths)
+    pt_off = xf_off + 24 * len(xfs)
+    total = pt_off + 8 * npts
+    buf = bytearray(total)
+    buf[0:4] = b'PPV1'
+    struct.pack_into('<H', buf, 4, 1)
+    struct.pack_into('<I', buf, 32, total)   # decode validates the blob length
+    struct.pack_into('<H', buf, 6, len(paths))
+    struct.pack_into('<H', buf, 8, ns)
+    struct.pack_into('<I', buf, 12, npts)
+    struct.pack_into('<I', buf, 16, style_off)
+    struct.pack_into('<I', buf, 20, path_off)
+    struct.pack_into('<I', buf, 24, xf_off)
+    struct.pack_into('<I', buf, 28, pt_off)
+    buf[36] = priority & 3
+    buf[37] = win_bits & 0xFF
+    struct.pack_into('<6i', buf, 40, *view)
+    for i, st in enumerate(styles):
         o = style_off + i * 56
-        b[o] = s['kind']; b[o+1] = s.get('rule', 0)
-        struct.pack_into('<H', b, o + 4, s.get('color', 0))
-        if s['kind'] == 1:
-            for k, c in enumerate(s['ramp']):
-                struct.pack_into('<H', b, o + 8 + k * 2, c)
-        struct.pack_into('<3i', b, o + 40, s.get('gx', 0), s.get('gy', 0), s.get('t0', 0))
+        buf[o] = st['kind']; buf[o + 1] = st.get('rule', 0); buf[o + 2] = st.get('flags', 0)
+        if st['kind'] == 2:                       # texture
+            struct.pack_into('<H', buf, o + 8, st['slot'])
+            struct.pack_into('<6i', buf, o + 12, *st['uv'])
+        elif st['kind'] == 1:                     # gradient ramp
+            ramp = st.get('ramp') or [0] * 16
+            for k in range(16):
+                struct.pack_into('<H', buf, o + 8 + k * 2, ramp[k])
+            struct.pack_into('<iii', buf, o + 40, st.get('gx', 0), st.get('gy', 0), st.get('t0', 0))
+        else:                                     # solid
+            struct.pack_into('<H', buf, o + 4, st.get('color', 0))
     pi = 0
     for i, (pts, si, xf) in enumerate(paths):
         o = path_off + i * 16
-        struct.pack_into('<I', b, o, pi)
-        struct.pack_into('<H', b, o + 4, len(pts))
-        struct.pack_into('<H', b, o + 6, si)
-        struct.pack_into('<i', b, o + 8, xf_index[id(xf)] if xf is not None else -1)
+        struct.pack_into('<I', buf, o, pi)
+        struct.pack_into('<H', buf, o + 4, len(pts))
+        struct.pack_into('<H', buf, o + 6, si)
+        struct.pack_into('<i', buf, o + 8, xfs.index(xf) if xf is not None else -1)
         pi += len(pts)
     for i, xf in enumerate(xfs):
-        struct.pack_into('<6i', b, xf_off + i * 24, *xf)
+        struct.pack_into('<6i', buf, xf_off + i * 24, *xf)
     pi = 0
     for pts, si, xf in paths:
         for (x, y) in pts:
-            struct.pack_into('<2i', b, pt_off + pi * 8, int(round(x * 65536)), int(round(y * 65536)))
+            struct.pack_into('<2i', buf, pt_off + pi * 8,
+                             int(round(x * 65536)), int(round(y * 65536)))
             pi += 1
     with open(path, 'wb') as f:
-        f.write(bytes(b))
+        f.write(bytes(buf))
     return total
 
 def close(pts):
@@ -648,6 +657,30 @@ def sprite_timeline(frames, f):
                 tl.pop(val, None)
     return tl
 
+
+def m6_inv(m):
+    a, b, c, d, e, f = m
+    det = a * d - b * c
+    if abs(det) < 1e-12:
+        return IDENT
+    ia, ib, ic, id_ = d / det, -b / det, -c / det, a / det
+    return (ia, ib, ic, id_, -(ia * e + ic * f), -(ib * e + id_ * f))
+
+def uv_for(fill_m, place_m, kx, ky):
+    """screen px -> texel of the 256x256 bank.
+    texel = S(256/src) . F . 20 . place^-1 . screen
+    F maps TWIPS to texel (SWF); points are in px, hence the 20.
+    F is NOT inverted - _fill() stores it raw."""
+    F = tuple(fill_m)
+    T = (20.0, 0.0, 0.0, 20.0, 0.0, 0.0)
+    S = (kx, 0.0, 0.0, ky, 0.0, 0.0)
+    m = compose(compose(S, F), compose(T, m6_inv(place_m)))
+    a, b, c, d, e, f = m
+    Q = 65536.0
+    # engine mat6 evaluates x' = a*x + b*y ; SWF means a*x + c*y
+    return (int(round(a * Q)), int(round(c * Q)), int(round(b * Q)),
+            int(round(d * Q)), int(round(e * Q)), int(round(f * Q)))
+
 def flatten(tl, shapes, sprites, cache, f, depth_left=8, seam=frozenset(),
             parent=IDENT):
     """Resolve a display list into placed instances: [(shape, world_matrix)].
@@ -670,53 +703,27 @@ def flatten(tl, shapes, sprites, cache, f, depth_left=8, seam=frozenset(),
                                depth_left - 1, seam | {ch}, wm))
     return out
 
-def build_frame(frame, movie, scale, canvas, max_paths, instances=None):
+def build_frame(frame, movie, scale, canvas, max_paths, instances=None, texmap=None):
     cw, ch = canvas
     mx, my = movie['size'][0], movie['size'][1]
     s = min(cw / max(mx, 1), ch / max(my, 1)) if scale is None else scale
-    # Points stay in twips through parsing; the view scales pixels, so the
-    # per-path matrix is a pixel-space placement and points are divided by 20.
+    # The SWF header RECT is the stage. Scale it to the canvas and centre it;
+    # never auto-fit to content, which silently reframes the artwork.
     view = (s, 0, 0, s, (cw - mx * s) / 2, (ch - my * s) / 2)
     view = tuple(int(round(v * 65536)) for v in view)
     styles, paths, style_of = [], [], {}
     if instances is None:
         instances = flatten(frame, movie['shapes'], movie['sprites'], {}, 0)
-    # Content bounds in stage pixels. Placement maths is a separate question
-    # from framing, so measure the former before deciding the latter.
-    bx0 = by0 = 1e18
-    bx1 = by1 = -1e18
     for shape, m in instances:
-        a, b_, c, d, e, f = m
-        for con in shape['contours']:
-            for (px, py) in con['pts']:
-                x = px / 20.0; y = py / 20.0
-                wx = a * x + c * y + e
-                wy = b_ * x + d * y + f
-                if wx < bx0: bx0 = wx
-                if wx > bx1: bx1 = wx
-                if wy < by0: by0 = wy
-                if wy > by1: by1 = wy
-    if instances and bx1 > bx0 and by1 > by0:
-        bw, bh = bx1 - bx0, by1 - by0
-        s = min(cw / max(bw, 1e-6), ch / max(bh, 1e-6)) if scale is None else scale
-        view = (s, 0, 0, s, (cw - bw * s) / 2 - bx0 * s, (ch - bh * s) / 2 - by0 * s)
-        view = tuple(int(round(v * 65536)) for v in view)
-        sys.stderr.write('  content bbox %.0f,%.0f .. %.0f,%.0f  (%dx%d)  scale %.4f\n'
-                         % (bx0, by0, bx1, by1, bw, bh, s))
-    for shape, m in instances:
-        # SWF (a,b,c,d,e,f) means x' = a*x + c*y + e ; ppu16_mat6 evaluates
-        # x' = a*x + b*y, so b and c swap on the way in.
         xf = (int(round(m[0] * 65536)), int(round(m[2] * 65536)),
               int(round(m[1] * 65536)), int(round(m[3] * 65536)),
               int(round(m[4] * 65536)), int(round(m[5] * 65536)))
-        if os.environ.get('SWF2ROM_NO_TRANSLATE'):
-            xf = xf[:4] + (0, 0)
         for ci, con in enumerate(shape['contours']):
             fi = con['fill']
             if fi is None or fi == 0 or fi > len(shape['fills']):
                 continue
             fill = shape['fills'][fi - 1]
-            key = (id(shape), fi)
+            key = (id(shape), fi, id(m))
             if key not in style_of:
                 t = fill.get('t')
                 if t == 'solid':
@@ -724,6 +731,10 @@ def build_frame(frame, movie, scale, canvas, max_paths, instances=None):
                 elif t in ('linear', 'radial', 'focal') and fill.get('stops'):
                     styles.append({'kind': 1, 'rule': 0, 'ramp': ramp16(fill['stops']),
                                    'gx': 0, 'gy': 0, 't0': 0, 'linear': t == 'linear'})
+                elif t == 'bitmap' and texmap and fill.get('id') in texmap:
+                    slot, kx, ky = texmap[fill['id']]
+                    styles.append({'kind': 2, 'rule': 0, 'slot': slot,
+                                   'uv': uv_for(fill['matrix'], m, kx, ky)})
                 else:
                     style_of[key] = -1
                     continue
@@ -765,6 +776,57 @@ int main(void)
 }
 '''
 
+def decompress_raw(raw):
+    if raw[:3] == b'CWS':
+        b = zlib.decompress(raw[8:])
+        return b'FWS' + bytes([raw[3]]) + struct.pack('<I', 8 + len(b)) + b
+    return raw
+
+def build_textures(raw, movie, outdir, limit=12):
+    """Quantise the bitmaps this frame actually uses into a 256x256 8bpp bank.
+    Resampling to 256 and folding the ratio into the uv matrix keeps tiling
+    exact, and lets the engine reuse sample_map()'s 256 assumption."""
+    try:
+        import bitmap as bm
+        from PIL import Image
+    except Exception as e:
+        print('textures: unavailable (%s)' % e)
+        return {}
+    full = decompress_raw(raw)
+    br = Br(full, 8); rect(br); br.u16(); br.u16(); br.align()
+    taglist = list(tags(full, br.pos, len(full)))
+    want = set()
+    for shape, m in flatten(movie['frames'][0] if movie['frames'] else {},
+                            movie['shapes'], movie['sprites'], {}, 0):
+        for f in shape['fills']:
+            if f.get('t') == 'bitmap':
+                want.add(f['id'])
+    if not want:
+        return {}
+    imgs = bm.load_bitmaps(full, taglist)
+    ids = [i for i in sorted(want) if i in imgs][:limit]
+    texmap, recs = {}, []
+    for slot, bid in enumerate(ids):
+        im = imgs[bid]
+        w, h = im.size
+        kx, ky = 256.0 / w, 256.0 / h
+        im256 = im.convert('RGBA').resize((256, 256), Image.NEAREST)
+        rgb = Image.new('RGB', (256, 256), (0, 0, 0))
+        rgb.paste(im256, (0, 0), im256)
+        q = rgb.quantize(colors=256, method=Image.MEDIANCUT)
+        idx = q.tobytes()
+        pal = q.getpalette()[:768]
+        pal565 = b''.join(struct.pack('<H', ((pal[3*k] >> 3) << 11) |
+                                      ((pal[3*k+1] >> 2) << 5) | (pal[3*k+2] >> 3))
+                          for k in range(256))
+        recs.append(struct.pack('<H', bid) + pal565 + idx)
+        texmap[bid] = (slot, kx, ky)
+    blob = b'TEX1' + struct.pack('<H', len(recs)) + b''.join(recs)
+    path = os.path.join(outdir, 'textures.tex')
+    open(path, 'wb').write(blob)
+    print('textures: %d banked, %d bytes -> %s' % (len(recs), len(blob), path))
+    return texmap
+
 def main(argv):
     if len(argv) < 3:
         print(__doc__.strip().splitlines()[0])
@@ -789,10 +851,11 @@ def main(argv):
               'shapes': len(movie['shapes']), 'actionscript': movie['as_ops'],
               'unsupported': movie['unsupported'], 'paths': 0, 'styles': 0}
     scene_size = 0
+    texmap = build_textures(open(src, 'rb').read(), movie, out)
     cache = {}
     for fi, frame in enumerate(movie['frames'][:max_frames]):
         inst = flatten(frame, movie['shapes'], movie['sprites'], cache, fi)
-        paths, styles, view = build_frame(frame, movie, scale, canvas, 1024, inst)
+        paths, styles, view = build_frame(frame, movie, scale, canvas, 1024, inst, texmap)
         if not paths: continue
         name = 'scene.ppv' if fi == 0 else 'frames/f%03d.ppv' % fi
         n = write_ppv(os.path.join(out, 'assets', name), paths, styles, view)

@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 /* 6-term 16.16 affine matrix (layer model). */
-typedef struct { int32_t a, b, c, d, e, f; } ppu16_mat6_t;
+typedef struct ppu16_affine_s { int32_t a, b, c, d, e, f; } ppu16_mat6_t;
 
 /* 2x2 16.16 matrix (affine sprites, centred transforms).               */
 typedef struct { int32_t a, b, c, d; } ppu16_mat_t;
@@ -109,6 +109,9 @@ static inline uint8_t ppu16_lod_for_step(int32_t a, int32_t c)
 void ppu16_affine_sample_buf(uint16_t *dst, int dst_stride, int w, int h,
                              const ppu16_affine_t *L,
                              const ppu16_mat6_t *rowmat);
+
+uint16_t ppu16_affine_texel(const ppu16_affine_t *L, uint8_t lod,
+                            int32_t u, int32_t v);
 
 void ppu16_affine_dup_h(uint16_t *dst, const uint16_t *src, int n);
 void ppu16_affine_dup_hv(uint16_t *dst, int dst_stride,

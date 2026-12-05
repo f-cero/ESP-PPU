@@ -35,11 +35,17 @@ typedef struct {
     ppu16_vec_style_t  styles[PPU16_MAX_VEC_PATHS];
     uint16_t           ramps[PPU16_MAX_VEC_PATHS][PPU16_VEC_RAMP];
     ppu16_mat6_t       xf[PPU16_MAX_VEC_PATHS];
+    uint16_t           tex_slot[PPU16_MAX_VEC_PATHS];
 } ppu16_ppv_t;
 
 /* Validate and bind. `blob` must be 4-byte aligned and outlive the scene.
  * On success out->vec is ready to assign to ppu16_t::vec.                */
 ppu16_err_t ppu16_ppv_decode(const void *blob, size_t len, ppu16_ppv_t *out);
+
+/* Point every textured style at its bound texture. The bank lives in ROM
+ * (or PSRAM); nothing is copied. Call once after decode, before render. */
+void ppu16_ppv_bind_tex(ppu16_ppv_t *out,
+                        const ppu16_affine_t *const *bank, uint16_t n);
 
 /* Path-count metadata without decoding, for frame banks.                 */
 ppu16_err_t ppu16_ppv_info(const void *blob, size_t len,

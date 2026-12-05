@@ -77,6 +77,15 @@ ppu16_err_t ppu16_ppv_decode(const void *blob, size_t len, ppu16_ppv_t *out)
         st->gx = rds32(s + 40);
         st->gy = rds32(s + 44);
         st->t0 = rds32(s + 48);
+        if (st->kind == PPU16_VF_TEX) {
+            /* Textures are run-time addresses (mip + palette), never file
+             * offsets, so the file carries only the slot and the matrix. */
+            out->tex_slot[i] = rd16(s + 8);
+            st->uv.a = rds32(s + 12); st->uv.b = rds32(s + 16);
+            st->uv.c = rds32(s + 20); st->uv.d = rds32(s + 24);
+            st->uv.e = rds32(s + 28); st->uv.f = rds32(s + 32);
+            st->tex = NULL;
+        }
     }
 
     for (uint16_t i = 0; i < np; i++) {
@@ -120,4 +129,16 @@ ppu16_err_t ppu16_ppv_decode(const void *blob, size_t len, ppu16_ppv_t *out)
     out->vec.win_bits = b[37];
     out->vec.enabled = 1;
     return PPU16_OK;
+}
+
+void ppu16_ppv_bind_tex(ppu16_ppv_t *out,
+                        const ppu16_affine_t *const *bank, uint16_t n)
+{
+    if (!out || !bank) return;
+    for (uint16_t i = 0; i < out->vec.style_count && i < PPU16_MAX_VEC_PATHS; i++) {
+        ppu16_vec_style_t *st = &out->styles[i];
+        if (st->kind != PPU16_VF_TEX) continue;
+        uint16_t slot = out->tex_slot[i];
+        st->tex = (slot < n) ? bank[slot] : NULL;
+    }
 }
