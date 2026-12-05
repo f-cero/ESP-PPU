@@ -709,6 +709,8 @@ def build_frame(frame, movie, scale, canvas, max_paths, instances=None):
         xf = (int(round(m[0] * 65536)), int(round(m[2] * 65536)),
               int(round(m[1] * 65536)), int(round(m[3] * 65536)),
               int(round(m[4] * 65536)), int(round(m[5] * 65536)))
+        if os.environ.get('SWF2ROM_NO_TRANSLATE'):
+            xf = xf[:4] + (0, 0)
         for ci, con in enumerate(shape['contours']):
             fi = con['fill']
             if fi is None or fi == 0 or fi > len(shape['fills']):
