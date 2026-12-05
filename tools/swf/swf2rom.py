@@ -536,6 +536,8 @@ def close(pts):
         return pts
     return pts[:-1] if len(pts) > 3 else pts
 
+BUFS = {}
+
 def build_frame(frame, movie, scale, canvas, max_paths):
     cw, ch = canvas
     mx, my = movie['size'][0], movie['size'][1]
@@ -561,12 +563,18 @@ def build_frame(frame, movie, scale, canvas, max_paths):
             fill = shape['fills'][fi - 1]
             key = (id(shape), fi)
             if key not in style_of:
-                if fill['t'] == 'solid':
+                t = fill.get('t')
+                if t == 'solid':
                     styles.append({'kind': 0, 'rule': 0, 'color': rgb565(fill['rgba'])})
-                else:
+                elif t in ('linear', 'radial', 'focal') and fill.get('stops'):
                     styles.append({'kind': 1, 'rule': 0, 'ramp': ramp16(fill['stops']),
-                                   'gx': 0, 'gy': 0, 't0': 0, 'linear': fill['t'] == 'linear'})
+                                   'gx': 0, 'gy': 0, 't0': 0, 'linear': t == 'linear'})
+                else:
+                    BUFS['fill_' + str(t)] = BUFS.get('fill_' + str(t), 0) + 1
+                    style_of[key] = -1
+                    continue
                 style_of[key] = len(styles) - 1
+            if style_of.get(key, -1) < 0: continue
             pts = close(con['pts'])
             if len(pts) < 3 or len(paths) >= max_paths: continue
             paths.append((pts, style_of[key], rec.get('m') and xf or None))
