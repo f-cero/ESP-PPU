@@ -66,18 +66,46 @@ renderers were answering different questions.
 1. Recursive timeline flatten. Walk `place`, compose `parent_matrix × place_matrix`
    from the root down into sprites, cap recursion (8 is ample) and keep a visited set
    against looped sprite graphs.
-2. Emit one `ppv` path per *placed instance*, not per shape. Point arrays may be
+2. **Simulate the display list, per frame — not per PlaceObject.** A SWF timeline is
+   stateful, and the reporter of this doc was right that a naive flatten produces
+   stale or missing sprites from frame 2 onward while looking perfect at
+   `--max-frames 3`. Measured on `sk2.swf`: **3074 `PlaceObject2` (tag 26), of which
+   311 are modify records (Move flag set, no character id), 2095 `RemoveObject2`
+   (tag 28), 76 `DefineSprite`**. So the loop must be:
+
+   ```
+   for each ShowFrame:
+       apply every tag of that frame in order:
+         PlaceObject2 with char  -> set depth (replace)
+         PlaceObject2 (no char)  -> MODIFY: merge matrix/cxform/ratio onto the
+                                    resident record, keep its character
+         RemoveObject2 (28)      -> delete depth
+         RemoveObject (5)        -> delete depth  (v1: char u16 then depth u16)
+         PlaceObject (4)         -> v1, no flags byte, matrix always present
+       snapshot: for each depth, emit instance with composed matrix
+   ```
+
+   A modify over a depth that was never placed is malformed — log and skip, never
+   crash. Corollary for `parse_place()`: `0x01` is the Move flag and must be kept;
+   `0x40` is **ClipDepth**, not ratio (`0x10` is ratio, and `0x80` is clip *actions*
+   — do not let the two `clip` keys collide, which is a bug I introduced and fixed
+   while writing this section).
+3. Emit one `ppv` path per *placed instance*, not per shape. Point arrays may be
    shared (two instances, two `xform` entries) — `write_ppv` already dedupes matrices
    by identity, extend that to points.
-3. Give `preview.py` a `--placed` mode that composites at true stage coordinates and
+4. Give `preview.py` a `--placed` mode that composites at true stage coordinates and
    auto-fits the *canvas*, not each shape. Keep the normalised mode as `--check`.
    Then the two renderers agree by construction.
-4. Only after that re-measure: on-canvas paths must be > 0, and the y range must
+5. Only after that re-measure: on-canvas paths must be > 0, and the y range must
    intersect 0..180.
 
 **Acceptance test.** Frame 1 renders recognisably (compare with Ruffle's render of the
 same frame); `ppu16_vec_build()` returns > 0; no path's bounding box lies entirely
 outside the canvas unless its placement says it should.
+
+**Not present in this corpus:** `PlaceObject` v1 (tag 4), `RemoveObject` v1 (tag 5)
+and `PlaceObject3` (tag 70) are all 0 in `sk2` — implemented above defensively, but
+tag 70 is *not* implemented and should be treated as unsupported until a file needs it.
 
 **Expected scale of change.** ~150 lines in `swf2rom.py` (`analyse` + `build_frame`),
 ~30 in `preview.py`. No engine change.

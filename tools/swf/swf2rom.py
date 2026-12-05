@@ -297,17 +297,26 @@ def parse_place(body, move=False):
     br = Br(body)
     flags = br.u8()
     depth = br.u16()
-    rec = {'depth': depth, 'flags': flags}
+    rec = {'depth': depth, 'flags': flags, 'move': bool(flags & 0x01)}
     if flags & 0x02: rec['char'] = br.u16()
     if flags & 0x04: rec['m'] = matrix(br)
     if flags & 0x08:
         br.align()
         nb = br.ub(4); br.ub(4); br.ub(4); br.ub(4)
     if flags & 0x10:
-        br.align(); br.u16()
+        br.align(); rec['ratio'] = br.u16()
     if flags & 0x20: rec['name'] = body[br.pos:br.pos+64].split(b'\0')[0].decode('latin1')
-    if flags & 0x40: rec['ratio'] = br.u16()
+    if flags & 0x40: rec['clip_depth'] = br.u16()
     if flags & 0x80: rec['clip'] = clip_actions(body, br)
+    return rec
+
+def parse_place1(body):
+    """PlaceObject (tag 4): CharacterId, Depth, MATRIX always present, then an
+    optional CXFORMWITHALPHA if bytes remain. No flags byte, no move semantics —
+    this version can only add or replace at a depth."""
+    br = Br(body); cid = br.u16(); depth = br.u16()
+    rec = {'depth': depth, 'char': cid, 'flags': 0, 'move': False}
+    rec['m'] = matrix(br)
     return rec
 
 CLIP_EV = [(0x0001, 'load'), (0x0002, 'enterFrame'), (0x0004, 'unload'),
@@ -361,6 +370,21 @@ def analyse(swf):
     bg = 0x000000
     timeline = [{}]     # depth -> record
     p = br.pos
+    def apply_place(tl, rec):
+        # PlaceObject2 with no character id is a MODIFY: it replaces matrix /
+        # colour transform / ratio at a depth and keeps the character there. Merge
+        # onto the resident record or the sprite silently vanishes from that frame.
+        # A modify over an empty depth is malformed; log it, do not crash.
+        if 'char' not in rec:
+            base = tl.get(rec['depth'])
+            if base is None:
+                place_errors.append(1)
+                return
+            merged = dict(base)
+            merged.update({k: v for k, v in rec.items() if k not in ('flags',)})
+            rec = merged
+        tl[rec['depth']] = rec
+
     def safe_place(body):
         # A truncated PlaceObject2 must cost one sprite, not the whole import.
         try:
@@ -386,7 +410,17 @@ def analyse(swf):
                 sprites[sid] = ('sprite', body, br2.pos, fc)
             elif code == 26:
                 rec = safe_place(body)
-                if rec is not None: timeline[rec['depth']] = rec
+                if rec is not None: apply_place(timeline, rec)
+            elif code == 4:
+                try:
+                    rec = parse_place1(body)
+                except Exception:
+                    place_errors.append(1); rec = None
+                if rec is not None: apply_place(timeline, rec)
+            elif code == 5:
+                # RemoveObject: CharacterId UI16 then Depth UI16.
+                if len(body) >= 4:
+                    timeline.pop(struct.unpack_from('<H', body, 2)[0], None)
             elif code == 28:
                 d = struct.unpack_from('<H', body, 0)[0]
                 timeline.pop(d, None)
