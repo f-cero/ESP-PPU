@@ -44,6 +44,14 @@ int main(int argc, char **argv)
         size_t plen = slash ? (size_t)(slash - argv[1]) + 1 : 0;
         size_t tex; 
         memcpy(tp, argv[1], plen); strcpy(tp + plen, "textures.tex");
+        if (access(tp, 4) != 0) {            /* also accept the out-dir root */
+            size_t n = plen;
+            while (n > 0 && tp[n-1] != '/') n--;
+            if (n > 0) n--;                  /* strip "assets/" */
+            while (n > 0 && tp[n-1] != '/') n--;
+            if (n == 0) n = 0;
+            strcpy(tp + n, "textures.tex");
+        }
         tex = 0;
         if (access(tp, 4) == 0) {
             size_t tl; unsigned char *tb = slurp(tp, &tl);
