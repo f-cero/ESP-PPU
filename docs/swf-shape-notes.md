@@ -54,3 +54,17 @@ so 0x40/0x42 repeat and 0x41/0x43 clamp, and 0x42/0x43 disable smoothing. `previ
 and the future sampler currently ignore both bits and always clamp+smoothed. A tiled
 background will therefore show one tile stretched over the whole shape instead of the
 pattern. Not a parse bug -- the geometry is right -- but it is a rendering gap.
+
+### NewStyles banking (spec edition 3)
+
+Edition 3 resolves this: a NewStyles record replaces the active banks, later
+indexes are 1-based into the new bank, and the record begins a new drawing layer.
+`_records` already replaced the arrays and already dropped the open contour on any
+style change, so the parse behaviour agreed before the doc said so.
+
+What the corpus can and cannot prove: 1092 NewStyles records across 463 shapes, and
+the walk finds no case where a retained index exceeds the new bank -- so no file here
+distinguishes "replace" from "append". The claim is not testable from this corpus;
+it rests on the doc and on Flash behaviour nobody here can run. The one thing the
+walk does show is that NewStyles almost always carries a MoveTo, so treating the
+record as a layer boundary is safe for every shape present.
